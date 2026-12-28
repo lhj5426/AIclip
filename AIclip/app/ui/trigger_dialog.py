@@ -1,0 +1,612 @@
+"""触发器编辑窗口：多条匹配条件 + 多步操作。"""
+from __future__ import annotations
+
+import re
+
+from PySide6.QtCore import QFileInfo, Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QFileIconProvider, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+    QMessageBox, QPushButton, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
+)
+
+from ..macros import (
+    ACTION_TYPES, COMPARE_LABELS, COND_LABEL, COND_TYPES,
+    action_summary, normalize_trigger,
+)
+from .. import winutil
+from .process_picker import ProcessPickerDialog, _AimButton
+
+
+def _hint(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setStyleSheet("color:#8A8A8A;font-size:8.5pt;")
+    lbl.setWordWrap(True)
+    return lbl
+
+
+class FieldDialog(QDialog):
+    """单行输入弹窗：text（文本）/ int（毫秒）/ choice（下拉选一个）。"""
+
+    def __init__(self, title: str, label: str, value="", kind: str = "text",
+                 choices: list[str] | None = None, parent=None):
+        super().__init__(parent)
+        self._kind = kind
+        self.setWindowTitle(title)
+        self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.ed = None
+        self.spin = None
+        self.combo = None
+        if kind == "int":
+            self.spin = QSpinBox()
+            self.spin.setRange(0, 60000)
+            self.spin.setSingleStep(50)
+            self.spin.setSuffix(" 毫秒")
+            try:
+                self.spin.setValue(int(value))
+            except Exception:
+                self.spin.setValue(300)
+            form.addRow(label, self.spin)
+        elif kind == "choice":
+            self.combo = QComboBox()
+            items = list(choices or [])
+            self.combo.addItems(items)
+            if value in items:
+                self.combo.setCurrentIndex(items.index(value))
+            form.addRow(label, self.combo)
+        else:
+            self.ed = QLineEdit(str(value or ""))
+            form.addRow(label, self.ed)
+        lay.addLayout(form)
+        lay.addStretch(1)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("确定")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.resize(420, 112)
+
+    def value(self):
+        if self._kind == "int":
+            return int(self.spin.value())
+        if self._kind == "choice":
+            return str(self.combo.currentText() or "")
+        return self.ed.text()
+
+
+class AffixDialog(QDialog):
+    """添加前后缀：文字前缀/后缀，或勾选「用历史条目」按第 X 条历史拼上/拼下。"""
+
+    def __init__(self, cur: dict | None = None, parent=None):
+        super().__init__(parent)
+        cur = cur or {}
+        self.setWindowTitle("添加前后缀")
+        self.resize(480, 250)
+        self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.ed_prefix = QLineEdit(str(cur.get("prefix", "") or ""))
+        self.ed_prefix.setPlaceholderText("加在最前面的文字（可留空）")
+        self.ed_suffix = QLineEdit(str(cur.get("suffix", "") or ""))
+        self.ed_suffix.setPlaceholderText("加在最后面的文字（可留空）")
+        form.addRow("前缀：", self.ed_prefix)
+        form.addRow("后缀：", self.ed_suffix)
+        lay.addLayout(form)
+
+        self.cb_hist = QCheckBox("使用历史条目作为前后缀")
+        self.cb_hist.setChecked(bool(int(cur.get("hist_prefix", 0) or 0)
+                                     or int(cur.get("hist_suffix", 0) or 0)))
+        lay.addWidget(self.cb_hist)
+
+        self.hist_box = QWidget()
+        hf = QFormLayout(self.hist_box)
+        hf.setContentsMargins(0, 0, 0, 0)
+        hf.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        def _hist_row(cur_n: int):
+            w = QWidget()
+            row = QHBoxLayout(w)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(QLabel("第"))
+            sp = QSpinBox()
+            sp.setRange(0, 99)
+            sp.setValue(int(cur_n or 0))
+            row.addWidget(sp, 1)
+            row.addWidget(QLabel("条历史（0 = 不用）"))
+            return w, sp
+
+        w_pre, self.sp_prefix = _hist_row(int(cur.get("hist_prefix", 0) or 0))
+        w_suf, self.sp_suffix = _hist_row(int(cur.get("hist_suffix", 0) or 0))
+        hf.addRow("前缀用：", w_pre)
+        hf.addRow("后缀用：", w_suf)
+        lay.addWidget(self.hist_box)
+
+        self.cb_special = QCheckBox("允许特殊字符（\\n 换行、\\t 制表符）")
+        self.cb_special.setChecked(bool(cur.get("special", False)))
+        lay.addWidget(self.cb_special)
+        tip = QLabel("勾选后不用手打文字，直接取历史条目：从当前这条开始往前数，第 1 条 = 当前这条，"
+                     "第 2 条 = 上一条历史（更早、ID 更小），第 3 条 = 再往前一条，以此类推。"
+                     "不勾就按上面的文字前缀/后缀。")
+        tip.setStyleSheet("color:#8A8A8A;font-size:8.5pt;")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        lay.addStretch(1)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("确定")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self._on_ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        self.cb_hist.toggled.connect(self._sync_mode)
+        self._sync_mode()
+
+    def _sync_mode(self) -> None:
+        use_hist = self.cb_hist.isChecked()
+        self.hist_box.setVisible(use_hist)
+        self.ed_prefix.setEnabled(not use_hist)
+        self.ed_suffix.setEnabled(not use_hist)
+
+    def _on_ok(self) -> None:
+        if self.cb_hist.isChecked():
+            if self.sp_prefix.value() <= 0 and self.sp_suffix.value() <= 0:
+                QMessageBox.warning(self, "添加前后缀", "前缀和后缀至少有一个要选第几条历史。")
+                return
+        elif not self.ed_prefix.text() and not self.ed_suffix.text():
+            QMessageBox.warning(self, "添加前后缀", "前缀和后缀至少要填一个。")
+            return
+        self.accept()
+
+    def values(self) -> dict:
+        use_hist = self.cb_hist.isChecked()
+        pre = "" if use_hist else self.ed_prefix.text()
+        suf = "" if use_hist else self.ed_suffix.text()
+        if self.cb_special.isChecked():
+            pre = pre.replace("\\n", "\n").replace("\\t", "\t")
+            suf = suf.replace("\\n", "\n").replace("\\t", "\t")
+        return {"type": "add_affix", "prefix": pre, "suffix": suf,
+                "hist_prefix": self.sp_prefix.value() if use_hist else 0,
+                "hist_suffix": self.sp_suffix.value() if use_hist else 0,
+                "special": self.cb_special.isChecked()}
+
+
+class ReplaceDialog(QDialog):
+    """文本替换：匹配文本 / 替换文本 / 匹配模式 / 忽略大小写 / 允许特殊字符。"""
+
+    def __init__(self, cur: dict | None = None, parent=None):
+        super().__init__(parent)
+        cur = cur or {}
+        self.setWindowTitle("文本替换")
+        self.resize(440, 192)
+        self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.ed_find = QLineEdit(str(cur.get("find", "") or ""))
+        self.ed_repl = QLineEdit(str(cur.get("repl", "") or ""))
+        form.addRow("匹配文本：", self.ed_find)
+        form.addRow("替换文本：", self.ed_repl)
+        self.cb_mode = QComboBox()
+        self.cb_mode.addItem("普通文本", "literal")
+        self.cb_mode.addItem("正则表达式", "regex")
+        self.cb_mode.setCurrentIndex(1 if cur.get("regex") else 0)
+        form.addRow("文本匹配模式：", self.cb_mode)
+        lay.addLayout(form)
+
+        self.cb_case = QCheckBox("忽略大小写")
+        self.cb_case.setChecked(not bool(cur.get("case_sensitive", True)))
+        self.cb_special = QCheckBox("允许特殊字符（\\n 换行、\\t 制表符）")
+        self.cb_special.setChecked(bool(cur.get("special", False)))
+        lay.addWidget(self.cb_case)
+        lay.addWidget(self.cb_special)
+        lay.addStretch(1)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("确定")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self._on_ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _on_ok(self) -> None:
+        if not self.ed_find.text():
+            QMessageBox.warning(self, "文本替换", "匹配文本不能为空。")
+            return
+        if self.cb_mode.currentData() == "regex":
+            try:
+                re.compile(self.ed_find.text())
+            except re.error as e:
+                QMessageBox.warning(self, "文本替换", f"正则表达式写错了：{e}")
+                return
+        self.accept()
+
+    def values(self) -> dict:
+        find = self.ed_find.text()
+        repl = self.ed_repl.text()
+        if self.cb_special.isChecked():
+            find = find.replace("\\n", "\n").replace("\\t", "\t")
+            repl = repl.replace("\\n", "\n").replace("\\t", "\t")
+        return {"type": "replace_text", "find": find, "repl": repl,
+                "regex": self.cb_mode.currentData() == "regex",
+                "case_sensitive": not self.cb_case.isChecked(),
+                "special": self.cb_special.isChecked()}
+
+
+class TriggerEditDialog(QDialog):
+    """触发器编辑窗口。"""
+
+    def __init__(self, tr: dict | None = None, script_names: list[str] | None = None,
+                 parent=None, create_macro=None):
+        super().__init__(parent)
+        tr_norm = normalize_trigger(tr or {})
+        self._actions: list[dict] = [dict(a) for a in tr_norm.get("actions", [])]
+        self._script_names = list(script_names or [])
+        self._create_macro = create_macro
+        self._child_dlgs: list[QDialog] = []
+        self._cond_rows: dict[str, dict] = {}
+
+        self.setWindowTitle("编辑触发器" if tr else "新建触发器")
+        self.resize(620, 700)
+        self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+
+        lay = QVBoxLayout(self)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.ed_name = QLineEdit(str(tr_norm.get("name", "") or ""))
+        self.ed_name.setPlaceholderText("给触发器起个名字（可留空）")
+        form.addRow("名称", self.ed_name)
+        self.cb_enabled = QCheckBox("启用这个触发器")
+        self.cb_enabled.setChecked(bool(tr_norm.get("enabled", True)))
+        form.addRow("", self.cb_enabled)
+        self.cb_event = QComboBox()
+        self.cb_event.addItem("剪贴板内容变化时", "clipboard")
+        ev_idx = self.cb_event.findData(tr_norm.get("event", "clipboard"))
+        self.cb_event.setCurrentIndex(ev_idx if ev_idx >= 0 else 0)
+        form.addRow("事件", self.cb_event)
+        lay.addLayout(form)
+
+        g = QGroupBox("匹配条件（按启用的条件组合匹配；都不勾 = 不限制）")
+        vg = QVBoxLayout(g)
+        conds = tr_norm.get("conditions", []) or []
+        for ctype, _label in COND_TYPES:
+            existing = next((c for c in conds if c.get("type") == ctype), None)
+            self._build_cond_row(vg, ctype, existing)
+        vg.addWidget(_hint(
+            "启用的条件会组合起来一起判断：比如勾了「剪贴板文本」和「进程文件名」，"
+            "就是文本匹配且来自该进程；只勾「剪贴板文本」就只看文本。"
+            "比较方式（仅剪贴板文本）：包含 / 不包含 / 等于 / 不等于 / 为空 / 非空 / "
+            "正则表达式 / 通配符。"))
+        lay.addWidget(g)
+
+        g2 = QGroupBox("操作（按顺序执行）")
+        v2 = QVBoxLayout(g2)
+        self.lst_actions = QListWidget()
+        self.lst_actions.setMinimumHeight(110)
+        self.lst_actions.itemDoubleClicked.connect(lambda *_: self._edit_action())
+        v2.addWidget(self.lst_actions)
+
+        row = QHBoxLayout()
+        self.btn_add = QToolButton()
+        self.btn_add.setText("添加动作")
+        self.btn_add.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self)
+        for key, label in ACTION_TYPES:
+            act = menu.addAction(label)
+            act.triggered.connect(lambda _=False, k=key: self._add_action(k))
+        self.btn_add.setMenu(menu)
+        row.addWidget(self.btn_add)
+        btn_edit = QPushButton("编辑")
+        btn_del = QPushButton("删除")
+        btn_up = QPushButton("上移")
+        btn_down = QPushButton("下移")
+        btn_edit.clicked.connect(self._edit_action)
+        btn_del.clicked.connect(self._del_action)
+        btn_up.clicked.connect(lambda: self._move_action(-1))
+        btn_down.clicked.connect(lambda: self._move_action(1))
+        for b in (btn_edit, btn_del, btn_up, btn_down):
+            row.addWidget(b)
+        row.addStretch(1)
+        v2.addLayout(row)
+        lay.addWidget(g2)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("确定")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self._on_ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        self._refresh_actions()
+
+    # ------------------------------------------------------------ 条件行
+    def _build_cond_row(self, parent_lay, ctype: str, existing: dict | None) -> None:
+        row = QHBoxLayout()
+        cb = QCheckBox(COND_LABEL.get(ctype, ctype))
+        cb.setMinimumWidth(120)
+        row.addWidget(cb)
+        combo = None
+        case_cb = None
+        if ctype == "clipboard_text":
+            combo = QComboBox()
+            for key, label in COMPARE_LABELS:
+                combo.addItem(label, key)
+            row.addWidget(combo)
+        ed = QLineEdit()
+        ed.setPlaceholderText("要匹配的文字")
+        row.addWidget(ed, 1)
+        if ctype == "clipboard_text":
+            case_cb = QCheckBox("区分大小写")
+            row.addWidget(case_cb)
+        elif ctype == "proc_name":
+            btn_pick = QPushButton("选择进程...")
+            btn_pick.clicked.connect(lambda _=False, t=ctype: self._pick_process(t))
+            row.addWidget(btn_pick)
+        elif ctype in ("window_title", "window_class"):
+            btn_aim = _AimButton("拖到目标窗口上自动填写")
+            btn_aim.hwnd_picked.connect(lambda h, t=ctype: self._aim_fill(t, h))
+            row.addWidget(btn_aim)
+        parent_lay.addLayout(row)
+
+        if existing:
+            cb.setChecked(True)
+            if combo is not None:
+                idx = combo.findData(existing.get("compare") or "contains")
+                combo.setCurrentIndex(idx if idx >= 0 else 0)
+            ed.setText(str(existing.get("value", "") or ""))
+            if case_cb is not None:
+                case_cb.setChecked(bool(existing.get("case_sensitive")))
+
+        self._cond_rows[ctype] = {"cb": cb, "combo": combo, "edit": ed, "case": case_cb}
+        cb.toggled.connect(lambda _=False, t=ctype: self._sync_cond_row(t))
+        if combo is not None:
+            combo.currentIndexChanged.connect(lambda _=0, t=ctype: self._sync_cond_row(t))
+        self._sync_cond_row(ctype)
+
+    def _sync_cond_row(self, ctype: str) -> None:
+        w = self._cond_rows.get(ctype)
+        if not w:
+            return
+        on = w["cb"].isChecked()
+        if w["combo"] is not None:
+            w["combo"].setEnabled(on)
+            cmp = w["combo"].currentData()
+            w["edit"].setEnabled(on and cmp not in ("empty", "not_empty"))
+        else:
+            w["edit"].setEnabled(on)
+        if w["case"] is not None:
+            w["case"].setEnabled(on)
+
+    def _pick_process(self, ctype: str) -> None:
+        dlg = ProcessPickerDialog(None)
+
+        def on_ok(d):
+            name = d.selected_name()
+            if name:
+                w = self._cond_rows[ctype]
+                w["cb"].setChecked(True)
+                w["edit"].setText(name)
+
+        self._open_child(dlg, on_ok)
+
+    def _aim_fill(self, ctype: str, hwnd: int) -> None:
+        w = self._cond_rows[ctype]
+        val = winutil.window_title(hwnd) if ctype == "window_title" else winutil.window_class(hwnd)
+        if val:
+            w["cb"].setChecked(True)
+            w["edit"].setText(val)
+
+    # ------------------------------------------------------------ 操作列表
+    def _refresh_actions(self) -> None:
+        self.lst_actions.clear()
+        for a in self._actions:
+            self.lst_actions.addItem(QListWidgetItem(action_summary(a)))
+
+    def _make_action(self, key: str, cur: dict | None = None) -> dict | None:
+        """不需要额外输入的操作用：直接生成动作。"""
+        return {"type": key, "value": ""}
+
+    def _ask_simple_action(self, key: str, cur: dict | None, on_ok) -> bool:
+        """需要填参数的操作：开非阻塞小窗，填完回调 on_ok(动作)。
+
+        返回 True 表示已接管（异步），False 表示直接走 _make_action。
+        """
+        cur = cur or {}
+        if key == "add_affix":
+            self._ask_affix(cur, on_ok)
+            return True
+        if key == "replace_text":
+            self._ask_replace(cur, on_ok)
+            return True
+        if key == "run_macro":
+            if not self._script_names:
+                QMessageBox.information(self, "运行宏", "还没有宏，先到「脚本」页新建一个。")
+                return True
+            cur_name = str(cur.get("value", "") or "")
+            dlg = FieldDialog("运行宏", "选择宏：", cur_name, kind="choice",
+                              choices=list(self._script_names), parent=None)
+            self._open_child(dlg, lambda d: on_ok({"type": "run_macro", "value": d.value()}))
+            return True
+        if key in ("notify", "set_text"):
+            label = ("通知内容：" if key == "notify"
+                     else "输出文本（可用 {text} 代表当前文本）：")
+            dlg = FieldDialog("显示通知" if key == "notify" else "设置输出文本",
+                              label, str(cur.get("value", "") or ""), parent=None)
+            self._open_child(dlg, lambda d: on_ok({"type": key, "value": d.value()}))
+            return True
+        if key == "sleep_ms":
+            dlg = FieldDialog("等候", "毫秒：", int(cur.get("ms", 300) or 300),
+                              kind="int", parent=None)
+            self._open_child(dlg, lambda d: on_ok({"type": "sleep_ms", "ms": int(d.value())}))
+            return True
+        if key == "hotkey":
+            dlg = FieldDialog("运行热键", "组合键（例如 ctrl+v）：",
+                              str(cur.get("value", "") or ""), parent=None)
+
+            def done(d):
+                combo = str(d.value() or "").strip()
+                if combo:
+                    on_ok({"type": "hotkey", "value": combo})
+
+            self._open_child(dlg, done)
+            return True
+        return False
+
+    def _open_child(self, dlg: QDialog, on_ok) -> None:
+        """非阻塞地打开子弹窗：不挂 parent（独立顶层，可与其他窗口互相覆盖）、
+        带最小化、登记进编辑窗名单（主窗口隐藏/恢复时一起走），确定后回调 on_ok。"""
+        from .macro_page import adopt_window, register_dialog, unregister_dialog
+        dlg.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+        dlg.setModal(False)
+        self._child_dlgs.append(dlg)
+        register_dialog(dlg)
+        adopt_window(dlg, self)
+
+        def _finished(res, d=dlg):
+            if d in self._child_dlgs:
+                self._child_dlgs.remove(d)
+            unregister_dialog(d)
+            if res == QDialog.Accepted:
+                on_ok(d)
+            d.deleteLater()
+
+        dlg.finished.connect(_finished)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _ask_replace(self, cur: dict | None = None, on_ok=None) -> None:
+        dlg = ReplaceDialog(cur, None)
+        self._open_child(dlg, lambda d: on_ok and on_ok(d.values()))
+
+    def _ask_affix(self, cur: dict | None = None, on_ok=None) -> None:
+        dlg = AffixDialog(cur, None)
+        self._open_child(dlg, lambda d: on_ok and on_ok(d.values()))
+
+    def _append_action(self, a: dict) -> None:
+        self._actions.append(a)
+        self._refresh_actions()
+
+    def _add_action(self, key: str) -> None:
+        if key == "run_macro_new":
+            self._add_new_macro()
+            return
+        if self._ask_simple_action(key, None, self._append_action):
+            return
+        a = self._make_action(key)
+        if a is not None:
+            self._append_action(a)
+
+    def _add_new_macro(self) -> None:
+        from ..macros import TEMPLATE
+        from .macro_page import (MacroEditDialog, adopt_window, register_dialog,
+                                 unregister_dialog)
+        dlg = MacroEditDialog("", TEMPLATE, set(self._script_names), None)
+        adopt_window(dlg, self)
+        register_dialog(dlg)
+        self._child_dlgs.append(dlg)
+        dlg.setModal(False)
+
+        def done(res, d=dlg):
+            if d in self._child_dlgs:
+                self._child_dlgs.remove(d)
+            unregister_dialog(d)
+            if res == QDialog.Accepted:
+                name, code = d.values()
+                if name not in self._script_names:
+                    self._script_names.append(name)
+                if self._create_macro is not None:
+                    self._create_macro(name, code)
+                self._actions.append({"type": "run_macro", "value": name})
+                self._refresh_actions()
+            d.deleteLater()
+
+        dlg.finished.connect(done)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _edit_action(self) -> None:
+        row = self.lst_actions.currentRow()
+        if not (0 <= row < len(self._actions)):
+            return
+        a = self._actions[row]
+        key = a.get("type", "")
+
+        def on_ok(val, r=row):
+            if 0 <= r < len(self._actions):
+                self._actions[r] = val
+                self._refresh_actions()
+                self.lst_actions.setCurrentRow(r)
+
+        if self._ask_simple_action(key, a, on_ok):
+            return
+        new = self._make_action(key, a)
+        if new is not None:
+            self._actions[row] = new
+            self._refresh_actions()
+            self.lst_actions.setCurrentRow(row)
+
+    def _del_action(self) -> None:
+        row = self.lst_actions.currentRow()
+        if not (0 <= row < len(self._actions)):
+            return
+        self._actions.pop(row)
+        self._refresh_actions()
+
+    def _move_action(self, step: int) -> None:
+        row = self.lst_actions.currentRow()
+        dst = row + step
+        if not (0 <= row < len(self._actions)) or not (0 <= dst < len(self._actions)):
+            return
+        self._actions[row], self._actions[dst] = self._actions[dst], self._actions[row]
+        self._refresh_actions()
+        self.lst_actions.setCurrentRow(dst)
+
+    # ------------------------------------------------------------ 确定 / 取值
+    def _on_ok(self) -> None:
+        for _ctype, w in self._cond_rows.items():
+            if (w["cb"].isChecked() and w["combo"] is not None
+                    and w["combo"].currentData() == "regex"):
+                pat = w["edit"].text().replace("\r", "").replace("\n", "")
+                if pat:
+                    try:
+                        re.compile(pat)
+                    except re.error as e:
+                        QMessageBox.warning(self, "触发器", f"正则表达式写错了：{e}")
+                        return
+        self.accept()
+
+    def values(self) -> dict:
+        conds: list[dict] = []
+        for ctype, w in self._cond_rows.items():
+            if not w["cb"].isChecked():
+                continue
+            if ctype == "clipboard_text":
+                cmp = w["combo"].currentData() or "contains"
+                val = "" if cmp in ("empty", "not_empty") else w["edit"].text()
+                val = val.replace("\r", "").replace("\n", "")
+                c = {"type": ctype, "compare": cmp, "value": val,
+                     "case_sensitive": w["case"].isChecked()}
+            else:
+                c = {"type": ctype, "value": w["edit"].text()}
+            conds.append(c)
+        return {
+            "name": self.ed_name.text().strip(),
+            "enabled": self.cb_enabled.isChecked(),
+            "event": self.cb_event.currentData() or "clipboard",
+            "conditions": conds,
+            "actions": [dict(a) for a in self._actions],
+        }
