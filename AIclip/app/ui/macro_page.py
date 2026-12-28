@@ -251,15 +251,20 @@ class MacroPage(QWidget):
         v.addWidget(_hint(
             "全局排除：命中的文本不跑任何触发器。程序按进程名匹配（.exe 可写可不写，"
             "不区分大小写），关键字是文本里包含它就不处理。"))
-        self.tbl_exclude = _ClearTable(0, 2)
-        self.tbl_exclude.setHorizontalHeaderLabels(["类型", "内容"])
+        self.tbl_exclude = _ClearTable(0, 3)
+        self.tbl_exclude.setHorizontalHeaderLabels(["启用", "类型", "内容"])
         self.tbl_exclude.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_exclude.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl_exclude.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_exclude.verticalHeader().setVisible(True)    # 左侧行号 1,2,3...
         self.tbl_exclude.horizontalHeader().setStretchLastSection(True)
-        self.tbl_exclude.setColumnWidth(0, 90)
+        self.tbl_exclude.setColumnWidth(0, 44)
+        self.tbl_exclude.setColumnWidth(1, 90)
+        # 「启用」列：跟触发器一样，勾选框居中，点格子任意处切换
+        self.tbl_exclude.setItemDelegateForColumn(0, _CenterCheckDelegate(self.tbl_exclude))
+        self.tbl_exclude.check_col = 0
         self.tbl_exclude.itemDoubleClicked.connect(lambda *_: self._edit_exclude())
+        self.tbl_exclude.itemChanged.connect(self._on_exclude_checked)
         v.addWidget(self.tbl_exclude, 1)
 
         row = QHBoxLayout()
@@ -278,12 +283,29 @@ class MacroPage(QWidget):
         return [dict(e) for e in self.store.get("excludes", [])
                 if isinstance(e, dict)]
 
+    def _on_exclude_checked(self, item: QTableWidgetItem) -> None:
+        """点了排除项的「启用」勾：直接改数据并保存，立即生效。"""
+        if self._filling or item.column() != 0:
+            return
+        row = item.row()
+        lst = self.store.get("excludes", [])
+        if not (0 <= row < len(lst)):
+            return
+        on = item.checkState() == Qt.Checked
+        if bool(lst[row].get("enabled", True)) == on:
+            return
+        lst[row]["enabled"] = on
+        self._commit_excludes()
+        if 0 <= row < self.tbl_exclude.rowCount():
+            self.tbl_exclude.setCurrentCell(row, 0)
+
     def _new_exclude(self) -> None:
         dlg = _ExcludeDialog("program", "", None)
 
         def on_ok(d):
             typ, val = d.values()
-            self.store.setdefault("excludes", []).append({"type": typ, "value": val})
+            self.store.setdefault("excludes", []).append(
+                {"type": typ, "value": val, "enabled": True})
             self._commit_excludes()
 
         self._open_dialog(dlg, on_ok)
@@ -300,7 +322,8 @@ class MacroPage(QWidget):
         def on_ok(d):
             typ, val = d.values()
             if 0 <= row < len(lst):
-                lst[row] = {"type": typ, "value": val}
+                lst[row] = {"type": typ, "value": val,
+                            "enabled": bool(cur.get("enabled", True))}
             self._commit_excludes()
 
         self._open_dialog(dlg, on_ok)
@@ -678,12 +701,22 @@ class MacroPage(QWidget):
             self.tbl_scripts.setItem(i, 0, QTableWidgetItem(str(sc.get("name", ""))))
 
         rows = self._exclude_rows()
-        self.tbl_exclude.setRowCount(len(rows))
-        for i, e in enumerate(rows):
-            typ = str(e.get("type", "program"))
-            self.tbl_exclude.setItem(
-                i, 0, QTableWidgetItem("程序" if typ == "program" else "关键字"))
-            self.tbl_exclude.setItem(i, 1, QTableWidgetItem(str(e.get("value", ""))))
+        self._filling = True
+        try:
+            self.tbl_exclude.setRowCount(len(rows))
+            for i, e in enumerate(rows):
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled
+                             | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Checked if e.get("enabled", True) else Qt.Unchecked)
+                chk.setTextAlignment(Qt.AlignCenter)
+                self.tbl_exclude.setItem(i, 0, chk)
+                typ = str(e.get("type", "program"))
+                self.tbl_exclude.setItem(
+                    i, 1, QTableWidgetItem("程序" if typ == "program" else "关键字"))
+                self.tbl_exclude.setItem(i, 2, QTableWidgetItem(str(e.get("value", ""))))
+        finally:
+            self._filling = False
 
         triggers = self.store.get("triggers", [])
         self._filling = True

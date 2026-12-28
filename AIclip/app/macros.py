@@ -69,6 +69,7 @@ ACTION_TYPES = [
     ("erase_text", "擦除文本"),
     ("replace_text", "文本替换"),
     ("add_affix", "添加前后缀"),
+    ("append_lines", "追加行"),
     ("play_sound", "播放声音"),
     ("notify", "显示通知"),
     ("show_change", "显示文本更改通知"),
@@ -110,12 +111,13 @@ def load_macros() -> dict:
             v = str(e.get("value", "") or "").strip()
             if v:
                 t = "keyword" if str(e.get("type", "")) == "keyword" else "program"
-                excludes.append({"type": t, "value": v})
+                excludes.append({"type": t, "value": v,
+                                 "enabled": bool(e.get("enabled", True))})
     else:
         for v in _strs("exclude_programs"):
-            excludes.append({"type": "program", "value": v})
+            excludes.append({"type": "program", "value": v, "enabled": True})
         for v in _strs("exclude_keywords"):
-            excludes.append({"type": "keyword", "value": v})
+            excludes.append({"type": "keyword", "value": v, "enabled": True})
     return {"scripts": scripts, "triggers": triggers, "excludes": excludes}
 
 
@@ -210,6 +212,9 @@ def action_summary(a: dict) -> str:
     if typ == "replace_text":
         rgx = "（正则）" if a.get("regex") else ""
         return f"文本替换{rgx}：「{a.get('find', '')}」→「{a.get('repl', '')}」"
+    if typ == "append_lines":
+        val = str(a.get("value", "") or "")
+        return "追加行：" + val.replace("\n", " / ")
     if typ == "add_affix":
         pre = str(a.get("prefix", "") or "")
         suf = str(a.get("suffix", "") or "")
@@ -275,6 +280,8 @@ class MacroEngine:
         for e in items:
             if not isinstance(e, dict):
                 continue
+            if not bool(e.get("enabled", True)):
+                continue          # 关掉开关的排除项不生效
             typ = str(e.get("type", "program"))
             val = str(e.get("value", "") or "").strip()
             if not val:
@@ -528,6 +535,16 @@ class MacroEngine:
                     cur = cur + suf
                 elif suf and not sk and not cur.endswith(suf):
                     cur = cur + suf
+            elif typ == "append_lines":
+                add = str(a.get("value", "") or "")
+                if add:
+                    # 另起一行追加在原文后面；已经有同样的结尾就不重复加
+                    if cur == add or cur.endswith("\n" + add):
+                        pass
+                    elif not cur:
+                        cur = add
+                    else:
+                        cur = cur + ("" if cur.endswith("\n") else "\n") + add
             elif typ == "erase_text":
                 cur = ""
             elif typ == "replace_text":

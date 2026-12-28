@@ -7,7 +7,7 @@ from PySide6.QtCore import QFileInfo, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFileIconProvider, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
     QMessageBox, QPushButton, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -179,6 +179,42 @@ class AffixDialog(QDialog):
                 "hist_prefix": self.sp_prefix.value() if use_hist else 0,
                 "hist_suffix": self.sp_suffix.value() if use_hist else 0,
                 "special": self.cb_special.isChecked()}
+
+
+class AppendLinesDialog(QDialog):
+    """追加行：多行文本，处理完原文后另起一行接在下面。"""
+
+    def __init__(self, cur: dict | None = None, parent=None):
+        super().__init__(parent)
+        cur = cur or {}
+        self.setWindowTitle("追加行")
+        self.resize(440, 280)
+        self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(_hint("填要追加到原文下面的内容，每行一行；会从原文下一行开始接上。"))
+        self.ed_text = QPlainTextEdit()
+        self.ed_text.setPlainText(str(cur.get("value", "") or ""))
+        self.ed_text.setPlaceholderText("例如：\n游戏中文名：\n汉化组：")
+        lay.addWidget(self.ed_text, 1)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("确定")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self._on_ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _on_ok(self) -> None:
+        if not self.ed_text.toPlainText().strip():
+            QMessageBox.warning(self, "追加行", "追加内容不能为空。")
+            return
+        self.accept()
+
+    def values(self) -> dict:
+        # 去掉末尾多余空行，保留中间换行
+        text = self.ed_text.toPlainText().rstrip("\r\n")
+        return {"type": "append_lines", "value": text}
 
 
 class ReplaceDialog(QDialog):
@@ -426,6 +462,10 @@ class TriggerEditDialog(QDialog):
         cur = cur or {}
         if key == "add_affix":
             self._ask_affix(cur, on_ok)
+            return True
+        if key == "append_lines":
+            dlg = AppendLinesDialog(cur, None)
+            self._open_child(dlg, lambda d: on_ok(d.values()))
             return True
         if key == "replace_text":
             self._ask_replace(cur, on_ok)
