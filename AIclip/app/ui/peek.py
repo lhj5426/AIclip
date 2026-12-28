@@ -158,13 +158,20 @@ class ItemPeek(QWidget):
         self.edit_text.setStyleSheet(
             "QTextEdit{background:#FFFFFF;border:1px solid #E3E7EB;"
             "border-radius:4px;padding:4px;color:#1A1A1A;}")
-        self.edit_text.setFont(QFont(cfg["font_family"],
-                                     max(8, int(cfg["font_size"]) - 1)))
+        # 字号用上次 Ctrl+滚轮调好的，没有就跟随主设置
+        try:
+            saved_pt = int(cfg.get("peek_text_font_size", 0) or 0)
+        except Exception:
+            saved_pt = 0
+        if saved_pt <= 0:
+            saved_pt = max(8, int(cfg["font_size"]) - 1)
+        self.edit_text.setFont(QFont(cfg["font_family"], saved_pt))
+        self.edit_text.zoomed.connect(self._on_edit_font_zoomed)
         self.edit_text.installEventFilter(self)
         ev.addWidget(self.edit_text, 1)
         efoot = QHBoxLayout()
         efoot.setSpacing(4)
-        self.edit_hint = QLabel("Ctrl+Enter 保存")
+        self.edit_hint = QLabel(self._edit_hint_text())
         self.edit_hint.setStyleSheet(
             "color:#8A94A0;font-size:8pt;background:transparent;border:none;")
         efoot.addWidget(self.edit_hint)
@@ -345,6 +352,25 @@ class ItemPeek(QWidget):
                 logging.exception("悬浮窗大爆炸设置文本失败")
         # 文本编辑页
         self.edit_text.setPlainText(text if item.kind == KIND_TEXT else (item.content or ""))
+
+    def _edit_hint_text(self) -> str:
+        try:
+            pt = int(self.edit_text.font().pointSize())
+        except Exception:
+            pt = 0
+        return f"Ctrl+Enter 保存 · 字号 {pt}"
+
+    def _on_edit_font_zoomed(self, pt: int) -> None:
+        """悬浮窗文本框 Ctrl+滚轮调了字号：记进配置，重启后还用这个字号。"""
+        try:
+            self.cfg["peek_text_font_size"] = int(pt)
+        except Exception:
+            import logging
+            logging.exception("保存悬浮窗文本字号失败")
+        try:
+            self.edit_hint.setText(self._edit_hint_text())
+        except Exception:
+            pass
 
     def _save_edit(self) -> None:
         item = self._item

@@ -62,6 +62,8 @@ DEFAULTS: dict[str, Any] = {
     "burst_font_size": 11,
     # 大爆炸下方文本框的字号（Ctrl+滚轮调，自动记住）
     "burst_text_font_size": 11,
+    # 悬浮窗「文本」页的字号（Ctrl+滚轮调过后记住，0 = 跟随主字号）
+    "peek_text_font_size": 0,
     # 大爆炸窗口上次的位置和大小（"x,y,w,h"，空 = 用默认）
     "burst_geometry": "",
     # 打开图片用哪个程序：空 = 系统默认看图工具；填 exe 全路径则用它

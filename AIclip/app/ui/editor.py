@@ -9,7 +9,7 @@ HTML 进 html 字段（富文本粘贴用）。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QPainter, QPen, QTextCharFormat, QTextCursor,
 )
@@ -92,6 +92,8 @@ class ZoomTextEdit(QTextEdit):
     横线画在一个覆盖层上。字号一变，块的高度跟着变，两边都按实时布局重画。
     """
 
+    zoomed = Signal(int)      # Ctrl+滚轮改完字号后发出，参数是新的字号（pt）
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._gutter = _Gutter(self)
@@ -139,6 +141,10 @@ class ZoomTextEdit(QTextEdit):
                 self.zoomOut(1)
             e.accept()
             self._sync_gutter()      # 字号变了，行高和横线立刻跟着走
+            try:
+                self.zoomed.emit(int(self.font().pointSize()))
+            except Exception:
+                pass
             return
         super().wheelEvent(e)
 

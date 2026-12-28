@@ -446,6 +446,10 @@ class BurstDialog(QDialog):
             logging.exception("记住大爆炸文本框字号失败")
 
     def _save_font_size(self, px: int) -> None:
+        try:
+            self._update_count()      # 左下角「字号 X」立刻跟着变
+        except Exception:
+            pass
         if self.cfg is None:
             return
         try:
@@ -515,8 +519,13 @@ class BurstDialog(QDialog):
 
     def _update_count(self) -> None:
         n = sum(1 for sel in self.canvas.selected if sel)
+        try:
+            font_px = int(getattr(self.canvas, "_font_px", FONT_PX))
+        except Exception:
+            font_px = FONT_PX
         self.count.setText(
-            f"已选 {n} 个词块 · {len(self.preview.toPlainText())} 字")
+            f"已选 {n} 个词块 · {len(self.preview.toPlainText())} 字"
+            f" · 字号 {font_px}")
 
     def _on_clear(self) -> None:
         self.canvas.clear()
