@@ -1,7 +1,7 @@
 # AIclip
 是一款用AI使用Python开发的
 
-以clipdiary https://clipdiary.com/为基底
+以clipdiary https://clipdiary.com/ 为基底
 
 并缝合了
 
