@@ -224,7 +224,8 @@ def action_summary(a: dict) -> str:
             pre = f"第{hp}条历史"
         if hs > 0:
             suf = f"第{hs}条历史"
-        return f"添加前后缀：前「{pre}」 后「{suf}」"
+        pl = "（逐行）" if a.get("per_line") else ""
+        return f"添加前后缀{pl}：前「{pre}」 后「{suf}」"
     if typ == "notify":
         return f"显示通知：{a.get('value', '')}"
     if typ == "set_text":
@@ -526,15 +527,26 @@ class MacroEngine:
                     suf = suf.replace("{上一条}", _adj(-1)).replace("{下一条}", _adj(1))
                 # 已经有这个前缀/后缀就不重复加（例如正文本来就从 (ゲームCG) 开头）
                 pk = pre.strip()
-                if pk and not cur.startswith(pk):
-                    cur = pre + cur
-                elif pre and not pk and not cur.startswith(pre):
-                    cur = pre + cur
                 sk = suf.strip()
-                if sk and not cur.endswith(sk):
-                    cur = cur + suf
-                elif suf and not sk and not cur.endswith(suf):
-                    cur = cur + suf
+
+                def _affix_one(line: str) -> str:
+                    if pk and not line.startswith(pk):
+                        line = pre + line
+                    elif pre and not pk and not line.startswith(pre):
+                        line = pre + line
+                    if sk and not line.endswith(sk):
+                        line = line + suf
+                    elif suf and not sk and not line.endswith(suf):
+                        line = line + suf
+                    return line
+
+                if a.get("per_line"):
+                    # 逐行模式：多行文本每一行都加前缀/后缀（批量整理资源名用）
+                    cur = "\n".join(
+                        (_affix_one(ln) if ln.strip() else ln)
+                        for ln in cur.splitlines())
+                else:
+                    cur = _affix_one(cur)
             elif typ == "append_lines":
                 add = str(a.get("value", "") or "")
                 if add:

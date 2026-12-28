@@ -134,6 +134,9 @@ class AffixDialog(QDialog):
         self.cb_special = QCheckBox("允许特殊字符（\\n 换行、\\t 制表符）")
         self.cb_special.setChecked(bool(cur.get("special", False)))
         lay.addWidget(self.cb_special)
+        self.cb_per_line = QCheckBox("逐行添加（多行文本每一行都加前后缀）")
+        self.cb_per_line.setChecked(bool(cur.get("per_line", False)))
+        lay.addWidget(self.cb_per_line)
         tip = QLabel("勾选后不用手打文字，直接取历史条目：从当前这条开始往前数，第 1 条 = 当前这条，"
                      "第 2 条 = 上一条历史（更早、ID 更小），第 3 条 = 再往前一条，以此类推。"
                      "不勾就按上面的文字前缀/后缀。")
@@ -178,7 +181,8 @@ class AffixDialog(QDialog):
         return {"type": "add_affix", "prefix": pre, "suffix": suf,
                 "hist_prefix": self.sp_prefix.value() if use_hist else 0,
                 "hist_suffix": self.sp_suffix.value() if use_hist else 0,
-                "special": self.cb_special.isChecked()}
+                "special": self.cb_special.isChecked(),
+                "per_line": self.cb_per_line.isChecked()}
 
 
 class AppendLinesDialog(QDialog):

@@ -308,12 +308,19 @@ class BurstDialog(QDialog):
             b.setStyleSheet(seg_style)
             head_row.addWidget(b)
         self.btn_word.setChecked(True)
+        # 反向模式：正向是「选中的留下」，反向是「选中的删掉」
+        self.btn_reverse = QPushButton("反向")
+        self.btn_reverse.setCheckable(True)
+        self.btn_reverse.setToolTip("反向模式：点词块等于把词块从文本里删掉（选中 = 删除）")
+        self.btn_reverse.setStyleSheet(seg_style)
+        head_row.addWidget(self.btn_reverse)
         group = QButtonGroup(self)
         group.setExclusive(True)
         group.addButton(self.btn_word)
         group.addButton(self.btn_char)
         self.btn_word.clicked.connect(lambda: self._set_mode(False))
         self.btn_char.clicked.connect(lambda: self._set_mode(True))
+        self.btn_reverse.toggled.connect(self._set_reverse)
         lay.addLayout(head_row)
 
         try:
@@ -334,6 +341,7 @@ class BurstDialog(QDialog):
             "QScrollBar::add-line,QScrollBar::sub-line{height:0;}"
         )
         self._syncing = False     # setPlainText 期间不算用户改动
+        self._reverse = False     # 反向模式：选中 = 从文本里删除
 
         try:
             text_px = int((self.cfg or {}).get("burst_text_font_size", 11))
@@ -400,7 +408,14 @@ class BurstDialog(QDialog):
         self.btn_word.setChecked(True)
         self.btn_char.setChecked(False)
         self.canvas.set_tokens(split_words(self._text) if self._text.strip() else [])
-        self._set_preview("")
+        self._set_preview(self._text if self._reverse else "")
+        self._update_count()
+
+    def _set_reverse(self, on: bool) -> None:
+        """切换正向/反向：正向文本框从空开始（选中的拼进去），反向从原文开始（选中的删掉）。"""
+        self._reverse = bool(on)
+        self.canvas.clear()
+        self._set_preview(self._text if self._reverse else "")
         self._update_count()
 
     def _restore_geometry(self) -> None:
@@ -459,6 +474,12 @@ class BurstDialog(QDialog):
 
     def _set_mode(self, by_char: bool) -> None:
         """按单字炸 = 每个字一个块（保留空白/换行块），适合逐字挑或重组。"""
+        if self._reverse:
+            # 反向模式：按当前剩下的文本重新分词，之前删掉的保持删掉
+            cur = self.preview.toPlainText()
+            self.canvas.set_tokens(list(cur) if by_char else split_words(cur))
+            self._update_count()
+            return
         if by_char:
             self.canvas.set_tokens(list(self._text))
         else:
@@ -478,11 +499,17 @@ class BurstDialog(QDialog):
             self._syncing = False
 
     def _on_token_toggled(self, token: str, on: bool) -> None:
-        """点词块：选中 = 插到光标处；取消选中 = 把这块从文本里删掉。"""
-        if on:
-            self._insert_at_caret(token)
+        """点词块。正向：选中=插到光标处，取消=删掉；反向：选中=删掉，取消=加回。"""
+        if self._reverse:
+            if on:
+                self._remove_text(token)
+            else:
+                self._insert_at_caret(token)
         else:
-            self._remove_text(token)
+            if on:
+                self._insert_at_caret(token)
+            else:
+                self._remove_text(token)
         self._update_count()
 
     def _remove_text(self, text: str) -> None:
@@ -523,13 +550,15 @@ class BurstDialog(QDialog):
             font_px = int(getattr(self.canvas, "_font_px", FONT_PX))
         except Exception:
             font_px = FONT_PX
-        self.count.setText(
-            f"已选 {n} 个词块 · {len(self.preview.toPlainText())} 字"
-            f" · 字号 {font_px}")
+        txt = (f"已选 {n} 个词块 · {len(self.preview.toPlainText())} 字"
+               f" · 字号 {font_px}")
+        if self._reverse:
+            txt = "反向（选中=删除） · " + txt
+        self.count.setText(txt)
 
     def _on_clear(self) -> None:
         self.canvas.clear()
-        self._set_preview("")
+        self._set_preview(self._text if self._reverse else "")
         self._update_count()
 
     def _on_copy(self) -> None:

@@ -155,9 +155,43 @@ class MacroEditDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("确定")
         bb.button(QDialogButtonBox.Cancel).setText("取消")
+        btn_import = bb.addButton("导入", QDialogButtonBox.ActionRole)
+        btn_import.setToolTip("从 .py / .txt 文件导入代码，替换当前编辑框里的内容")
+        btn_import.clicked.connect(self._on_import)
         bb.accepted.connect(self._on_ok)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+
+    def _on_import(self) -> None:
+        """从文件导入宏代码：支持 .py / .txt，自动认 UTF-8 / GBK 编码。"""
+        f, _ = QFileDialog.getOpenFileName(
+            self, "导入宏代码", "",
+            "Python 脚本 (*.py);;文本文件 (*.txt);;所有文件 (*)")
+        if not f:
+            return
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
+            try:
+                with open(f, "r", encoding=enc) as fp:
+                    text = fp.read()
+                break
+            except (UnicodeDecodeError, OSError):
+                continue
+        if text is None:
+            try:
+                with open(f, "r", encoding="utf-8", errors="replace") as fp:
+                    text = fp.read()
+            except OSError as e:
+                QMessageBox.warning(self, "导入", f"读不了这个文件：\n{e}")
+                return
+        self.ed_code.setPlainText(text)
+        # 名称还空着的话，顺手用文件名当宏名
+        if not self.ed_name.text().strip():
+            try:
+                from pathlib import Path
+                self.ed_name.setText(Path(f).stem)
+            except Exception:
+                pass
 
     def _on_ok(self) -> None:
         name = self.ed_name.text().strip()
