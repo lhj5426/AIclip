@@ -408,19 +408,6 @@ class SettingsDialog(QDialog):
         self.ed_menu = QLineEdit(self.cfg["hotkey_paste_menu"])
         f2.addRow("打开", self.ed_menu)
 
-        self.sp_menu_count = QSpinBox()
-        self.sp_menu_count.setRange(1, 36)
-        self.sp_menu_count.setSuffix(" 条")
-        self.sp_menu_count.setValue(int(self.cfg["paste_menu_count"]))
-        f2.addRow("剪辑数量", self.sp_menu_count)
-
-        self.cb_tabs_pos = QComboBox()
-        self.cb_tabs_pos.addItem("底端", "bottom")
-        self.cb_tabs_pos.addItem("顶端", "top")
-        self.cb_tabs_pos.setCurrentIndex(
-            1 if str(self.cfg["paste_menu_tabs_pos"]) == "top" else 0)
-        f2.addRow("片段", self.cb_tabs_pos)
-
         self.cb_anchor = QComboBox()
         self.cb_anchor.addItem("光标旁边", "cursor")
         self.cb_anchor.addItem("活动窗口边", "window")
@@ -429,8 +416,8 @@ class SettingsDialog(QDialog):
         f2.addRow("位置", self.cb_anchor)
 
         f2.addRow(_hint(
-            "在任意程序里按「打开」那个键，就在那儿弹出最近几条剪辑 + 各片段库，"
-            "选一条直接贴过去，不用先开主窗口。"))
+            "在任意程序里按「打开」那个键，就在那儿弹出各片段库和文件夹，"
+            "选一条直接贴过去，不用先开主窗口（历史记录用快捷小窗看）。"))
         lay.addWidget(g2)
 
         note = QLabel("改完热键要重启程序才生效。")
@@ -477,8 +464,6 @@ class SettingsDialog(QDialog):
             hotkey_paste_menu=self.ed_menu.text().strip(),
             hotkey_paste_plain=self.ed_plain.text().strip(),
             hotkey_copy_burst=self.ed_burst.text().strip(),
-            paste_menu_count=self.sp_menu_count.value(),
-            paste_menu_tabs_pos=self.cb_tabs_pos.currentData(),
             paste_menu_anchor=self.cb_anchor.currentData(),
             image_viewer_path=self.ed_viewer.text().strip(),
         )

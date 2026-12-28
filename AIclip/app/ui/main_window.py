@@ -86,14 +86,19 @@ class _PasteMenu(QMenu):
         self._fitting = False
 
     def apply_saved_size(self) -> None:
-        """恢复上次拖拽后的菜单大小。"""
+        """按内容定大小：宽度要能放下标题栏文字和条目，高度贴合条目。"""
         try:
-            raw = str((self.cfg or {}).get("paste_menu_size", "") or "")
-            w, h = (int(v) for v in raw.split(","))
+            sh = self.sizeHint()
+            natural_w, natural_h = int(sh.width()), int(sh.height())
         except Exception:
-            return
-        if w < 180 or h < 120:
-            return
+            natural_w, natural_h = 0, 120
+        hdr_w = 0
+        try:
+            hdr_w = int(self._hdr.preferred_width())
+        except Exception:
+            pass
+        w = max(natural_w, hdr_w, 180)
+        h = max(120, natural_h)
         self.resize(w, h)
         self._place_grip()
         self._fit_texts()
@@ -195,15 +200,13 @@ class _MenuHeader(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(9, 0, 4, 0)
         lay.setSpacing(4)
-        self.lbl = QLabel("左键上屏 · 右键复制")
-        # 菜单拖窄时标题文字要让位，不能把最小宽度卡死
-        self.lbl.setMinimumWidth(0)
-        self.lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        # 标题栏要完整显示这句提示，宽度由它和按钮一起撑开
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._lbl_full = "左键上屏 · 右键复制"
+        self.lbl = QLabel(self._lbl_full)
         self.lbl.setStyleSheet(
             "color:#6A7A8A;font-size:8pt;background:transparent;border:none;")
         lay.addWidget(self.lbl, 1)
-        self._lbl_full = "左键上屏 · 右键复制"
-        self._lbl_shown = self._lbl_full
         btn_style = (
             "QPushButton{border:none;background:transparent;color:#5A6B7C;"
             "padding:1px 7px;border-radius:3px;font-size:8pt;}"
@@ -262,15 +265,14 @@ class _MenuHeader(QWidget):
         self._off = None
         super().mouseReleaseEvent(e)
 
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        w = self.lbl.width()
+    def preferred_width(self) -> int:
+        """标题栏完整显示「左键上屏 · 右键复制」和两个按钮需要的宽度。"""
         fm = self.lbl.fontMetrics()
-        text = self._lbl_full if w <= 0 else fm.elidedText(
-            self._lbl_full, Qt.ElideRight, w)
-        if text != self._lbl_shown:
-            self._lbl_shown = text
-            self.lbl.setText(text)
+        text_w = fm.horizontalAdvance(self._lbl_full) + 6
+        return (9 + text_w + 4
+                + self.pin_btn.sizeHint().width() + 4
+                + self.close_btn.sizeHint().width() + 6)
+
 
 
 class ItemModel(QAbstractListModel):
@@ -3763,6 +3765,7 @@ class MainWindow(QMainWindow):
         # 顶部标题栏：按住拖动菜单，带固定 / 关闭
         hdr_action = QWidgetAction(m)
         hdr = _MenuHeader(m, lambda on, mm=m: self._pin_paste_menu(mm, on), m)
+        m._hdr = hdr
         hdr_action.setDefaultWidget(hdr)
         m.addAction(hdr_action)
 
@@ -3780,27 +3783,9 @@ class MainWindow(QMainWindow):
                 tip.show_for(it, QRect(m.mapToGlobal(r.topLeft()), r.size()))
             menu.hovered.connect(on_hover)
 
-        def add(items: list[Item], menu: QMenu, limit: int | None = None) -> None:
-            bind_hover(menu)
-            # 这个菜单是快速上屏用的，只要文本；图片/文件/文件夹排不出去，
-            # 混在里面只会占位置（图片条目在这里点下去也只是一张图）
-            items = [it for it in items if it.kind == KIND_TEXT]
-            if limit:
-                items = items[:limit]
-            for i, it in enumerate(items):
-                mark = SLOT_CHARS[i] if i < len(SLOT_CHARS) else "·"
-                title = (it.title or it.content or it.kind_label).replace("\n", " ")
-                a = menu.addAction(f"({mark})  {title[:46]}")
-                # 菜单里只放得下一行，标题被截断是必然的。鼠标停上去由
-                # bind_hover 的气泡显示完整内容
-                a.setData(it)
-                # quiet=True：同上，上屏不发声、不动主列表
-                a.triggered.connect(
-                    lambda _=False, item=it: self._do_paste([item], quiet=True))
-
-        n = max(1, min(36, int(self.cfg["paste_menu_count"] or 10)))
+        # 这个窗口现在只放片段库和文件夹；历史记录改由快捷小窗负责，
+        # 两个窗口不再都列历史，省得功能重叠、窗口也小了一圈
         others = [x for x in self.library.names if x != HISTORY]
-        tabs_top = str(self.cfg["paste_menu_tabs_pos"] or "bottom") == "top"
 
         def add_tree(items: list[Item], menu: QMenu, limit: int = 36) -> None:
             """片段库按树显示：文件夹变成子菜单，悬停才展开它的内容。
@@ -3867,13 +3852,11 @@ class MainWindow(QMainWindow):
                 sub.aboutToShow.connect(build)
                 sub.addAction("加载中…").setEnabled(False)
 
-        if tabs_top and others:
+        if others:
             add_tabs()
-            m.addSeparator()
-        add(self.library.history.query(limit=n * 4), m, n)
-        if not tabs_top and others:
-            m.addSeparator()
-            add_tabs()
+        else:
+            a = m.addAction("（还没有片段库）")
+            a.setEnabled(False)
 
         # 弹出位置：鼠标旁 or 活动窗口边
         pos = QCursor.pos()
