@@ -819,9 +819,7 @@ class MainWindow(QMainWindow):
         )
         self.view.viewport().installEventFilter(self)
         self.view.verticalScrollBar().valueChanged.connect(self._on_scroll)
-        self.view.verticalScrollBar().valueChanged.connect(
-            lambda _: self.peek.hide_peek()
-        )
+        self.view.verticalScrollBar().valueChanged.connect(self._on_view_scrolled)
         root.addWidget(self.view, 1)
         # 列表建好了，这时才给顶部那条装事件过滤器（悬浮预览走 eventFilter）
         self.clip_strip.installEventFilter(self)
@@ -1203,7 +1201,8 @@ class MainWindow(QMainWindow):
         }
 
     def _reload_inner(self) -> None:
-        self.peek.hide_peek()
+        if not self._peek_should_stay():
+            self.peek.hide_peek()
         prev = self._current_item()
         prev_id = prev.id if prev else 0
 
@@ -1573,7 +1572,8 @@ class MainWindow(QMainWindow):
         item.is_last = False
         item.tree_lines = []
         self._reload_timer.stop()
-        self.peek.hide_peek()
+        if not self._peek_should_stay():
+            self.peek.hide_peek()
         self._hover_index = None
         self._suppress_peek = True
         try:
@@ -2118,6 +2118,33 @@ class MainWindow(QMainWindow):
             go()
 
     # ------------------------------------------------------------ 选中预览
+    def _peek_should_stay(self) -> bool:
+        """悬浮窗正在被操作（鼠标在上面 / 它是当前活动窗口）时，刷新列表别把它收掉。
+
+        典型场景：在悬浮窗「文本」里选中文字 Ctrl+C，剪贴板捕获会刷新历史列表，
+        之前这里会顺手 hide_peek，导致想连续复制几段时窗口一下就没了。
+        """
+        pk = getattr(self, "peek", None)
+        if pk is None or not pk.isVisible():
+            return False
+        try:
+            if pk.isActiveWindow() or pk.mouse_inside():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _on_view_scrolled(self, *_a) -> None:
+        # 鼠标在悬浮窗上时，列表的滚动（多为程序触发的刷新）不该把悬浮窗收掉
+        pk = getattr(self, "peek", None)
+        if pk is not None and pk.isVisible():
+            try:
+                if pk.mouse_inside():
+                    return
+            except Exception:
+                pass
+            pk.hide_peek()
+
     def _on_escape(self) -> None:
         """Esc 先收起预览浮窗，再按一次才隐藏窗口。"""
         if getattr(self, "peek", None) is not None and self.peek.isVisible():
