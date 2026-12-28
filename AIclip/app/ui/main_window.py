@@ -1949,6 +1949,16 @@ class MainWindow(QMainWindow):
         if h != self._last_external_hwnd:
             logging.info("粘贴目标切换 -> 0x%X %r", h, winutil.window_title(h)[:40])
         self._last_external_hwnd = h
+        # 顺手记下目标窗口里当前有焦点的控件（比如 DO 的过滤框）。
+        # 固定模式的小窗会一直开着，用户可能过了很久才点小窗条目，
+        # 只在「呼出小窗那一刻」记一次焦点早就过时了——DO 会把 Ctrl+V
+        # 当成往文件列表粘文件，变成多出一个 txt，而不是进过滤框。
+        try:
+            ctrl = winutil.focused_control(h)
+            if ctrl and winutil.belongs_to(ctrl, h):
+                self._paste_focus = ctrl
+        except Exception:
+            pass
 
     def _paste_target(self) -> int:
         """选出可用的粘贴目标窗口。"""
@@ -2058,6 +2068,15 @@ class MainWindow(QMainWindow):
                      target, winutil.window_title(target)[:40], n, hide, was_topmost)
 
         focus_ctrl = int(getattr(self, "_paste_focus", 0) or 0)
+        # 贴之前再向目标窗口现查一次焦点控件：固定小窗场景里目标窗口可能
+        # 在我们记录之后才换过焦点，现查到的更准；查不到就沿用之前记下的
+        try:
+            live = winutil.focused_control(target)
+            if live and winutil.belongs_to(live, target):
+                focus_ctrl = live
+                self._paste_focus = live
+        except Exception:
+            pass
 
         def send():
             ok = winutil.set_foreground(target)
