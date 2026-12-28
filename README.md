@@ -1,0 +1,2 @@
+# AIclip
+一款使用Python以clipdiary为基底缝合了ClipboardFusion和Clibor的界面丑不拉几但纯粹且实用WIN剪贴板工具
