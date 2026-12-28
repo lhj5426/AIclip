@@ -113,7 +113,11 @@ CREATE TABLE IF NOT EXISTS items (
     accessed    INTEGER NOT NULL DEFAULT 0,
     paste_count INTEGER NOT NULL DEFAULT 0,
     -- 1 = 这条是宏/触发器写回剪贴板生成的结果（不是人手复制的），列表里用橙底标出
-    macro_generated INTEGER NOT NULL DEFAULT 0
+    macro_generated INTEGER NOT NULL DEFAULT 0,
+    -- 多标签：逗号分隔（如「工作,素材」），空 = 没有标签
+    tags        TEXT    NOT NULL DEFAULT '',
+    -- 星标用的是哪个标签（星标体系：星标分类 = 标签），空 = 未星标
+    star_tag    TEXT    NOT NULL DEFAULT ''
 );
 """
 
@@ -160,6 +164,8 @@ class Item:
     accessed: int = 0
     paste_count: int = 0
     macro_generated: int = 0   # 1 = 宏/触发器生成的结果（列表橙底标出）
+    tags: str = ""             # 多标签，逗号分隔
+    star_tag: str = ""         # 星标所属标签（空 = 普通星标/未星标）
     # 运行时标记：这条来自哪个库（跨库搜索时用）。不存进数据库。
     db_file: str = ""
     # 运行时标记：树形显示用的层级 / 有没有子项 / 是否折叠
@@ -188,6 +194,16 @@ class Item:
             return f"{n} 字"
         return f"{n / 1024:.1f} KB"
 
+    def tag_list(self) -> list[str]:
+        return [t for t in (self.tags or "").split(",") if t]
+
+    def tags_prefix(self) -> str:
+        """列表副标题里的标签前缀： [工作] [素材]  ·  """
+        ts = self.tag_list()
+        if not ts:
+            return ""
+        return " ".join(f"[{t}]" for t in ts) + "  ·  "
+
     def subtitle_meta(self) -> str:
         """图片行底部那行：ID · 来源 · 分辨率 · 时间。"""
         bits: list[str] = []
@@ -199,7 +215,7 @@ class Item:
             bits.append(f"来自 {self.src_app}")
         bits.append(self.time_text)
         # 不再显示「用过 N 次」：绝大多数都是 1 次，纯噪声
-        return "  ·  ".join(bits)
+        return self.tags_prefix() + "  ·  ".join(bits)
 
     def subtitle(self) -> str:
         """列表第二行的灰色说明（开头带 #ID）。"""
@@ -218,7 +234,7 @@ class Item:
             bits.append(f"来自 {self.src_app}")
         bits.append(self.time_text)
         # 不再显示「用过 N 次」：绝大多数都是 1 次，纯噪声
-        return "  ·  ".join(bits)
+        return self.tags_prefix() + "  ·  ".join(bits)
 
 
 def _connect(path: Path = DB_PATH) -> sqlite3.Connection:
@@ -273,6 +289,16 @@ class Database:
         if "macro_generated" not in cols:
             self.conn.execute(
                 "ALTER TABLE items ADD COLUMN macro_generated INTEGER NOT NULL DEFAULT 0"
+            )
+            self.conn.commit()
+        if "tags" not in cols:
+            self.conn.execute(
+                "ALTER TABLE items ADD COLUMN tags TEXT NOT NULL DEFAULT ''"
+            )
+            self.conn.commit()
+        if "star_tag" not in cols:
+            self.conn.execute(
+                "ALTER TABLE items ADD COLUMN star_tag TEXT NOT NULL DEFAULT ''"
             )
             self.conn.commit()
 
@@ -376,14 +402,15 @@ class Database:
             """INSERT INTO items
                (tab_id,kind,title,content,html,img_path,thumb_path,img_w,img_h,
                 img_bytes,src_app,src_title,hash,is_link,is_html,parent_id,starred,
-                created,sort_key,accessed,paste_count,macro_generated)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                created,sort_key,accessed,paste_count,macro_generated,tags,star_tag)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 item.tab_id, item.kind, item.title, item.content, item.html, item.img_path,
                 item.thumb_path, item.img_w, item.img_h, item.img_bytes,
                 item.src_app, item.src_title, item.hash, item.is_link, item.is_html,
                 item.parent_id, item.starred, item.created, item.sort_key,
                 item.accessed, item.paste_count, int(item.macro_generated or 0),
+                item.tags or "", item.star_tag or "",
             ),
         )
         self.conn.commit()
@@ -465,6 +492,9 @@ class Database:
         until: int = 0,
         starred_only: bool = False,
         disk_only: bool = False,
+        tag: str = "",
+        star_tag: str = "",
+        star_untagged: bool = False,
         order_newest: bool = True,
         limit: int = 5000,
         offset: int = 0,
@@ -496,6 +526,14 @@ class Database:
             args.append(until)
         if starred_only:
             where.append("starred=1")
+        if star_tag:
+            where.append("starred=1 AND star_tag=?")
+            args.append(star_tag)
+        if star_untagged:
+            where.append("starred=1 AND (star_tag='' OR star_tag IS NULL)")
+        if tag:
+            where.append("instr(',' || tags || ',', ?) > 0")
+            args.append("," + tag + ",")
         if disk_only:
             # 「硬盘」分类：正文/标题是本地磁盘路径的文本（E://xxx、F://A01 这种）。
             # 盘符字母 + 冒号 + 反斜杠开头；文件夹照旧带上，树的层级才不会散。
@@ -545,6 +583,9 @@ class Database:
         src_app: str = "",
         starred_only: bool = False,
         disk_only: bool = False,
+        tag: str = "",
+        star_tag: str = "",
+        star_untagged: bool = False,
     ) -> int:
         """与 query 相同的过滤条件，只返回总数（分页要显示"共 N 条"）。"""
         where: list[str] = []
@@ -567,6 +608,14 @@ class Database:
             args.append(src_app)
         if starred_only:
             where.append("starred=1")
+        if star_tag:
+            where.append("starred=1 AND star_tag=?")
+            args.append(star_tag)
+        if star_untagged:
+            where.append("starred=1 AND (star_tag='' OR star_tag IS NULL)")
+        if tag:
+            where.append("instr(',' || tags || ',', ?) > 0")
+            args.append("," + tag + ",")
         if disk_only:
             where.append(
                 f"((kind={KIND_TEXT} AND is_link=0 AND ("
@@ -600,6 +649,35 @@ class Database:
             ).fetchone()[0]
         )
 
+    def star_default_count(self) -> int:
+        """没有分类标签的普通星标条数。"""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM items WHERE starred=1 AND (star_tag='' OR star_tag IS NULL)"
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def star_tags(self) -> list[tuple[str, int]]:
+        """星标用到的标签及条数（按条数多到少）。"""
+        rows = self.conn.execute(
+            "SELECT star_tag, COUNT(*) c FROM items WHERE starred=1 AND star_tag<>''"
+            " GROUP BY star_tag ORDER BY c DESC, star_tag"
+        ).fetchall()
+        return [(r[0], int(r[1])) for r in rows]
+
+    def all_tags(self, tab_id: int | None = None) -> list[tuple[str, int]]:
+        """库里用过的所有标签及条数，按条数多的排前面。"""
+        sql = "SELECT tags FROM items WHERE tags<>''"
+        args: list[Any] = []
+        if tab_id is not None:
+            sql += " AND tab_id=?"
+            args.append(tab_id)
+        counts: dict[str, int] = {}
+        for (raw,) in self.conn.execute(sql, args).fetchall():
+            for t in str(raw or "").split(","):
+                if t:
+                    counts[t] = counts.get(t, 0) + 1
+        return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
     def sources(self, tab_id: int | None = None) -> list[tuple[str, int]]:
         sql = "SELECT src_app, COUNT(*) c FROM items WHERE src_app<>''"
         args: list[Any] = []
@@ -615,6 +693,7 @@ class Database:
         allowed = {
             "title", "content", "starred", "tab_id", "img_path", "thumb_path",
             "img_w", "img_h", "img_bytes", "kind", "parent_id", "html", "is_html",
+            "tags", "star_tag",
         }
         sets, args = [], []
         for k, v in fields.items():

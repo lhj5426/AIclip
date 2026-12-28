@@ -279,6 +279,8 @@ class BurstDialog(QDialog):
         self._restore_geometry()
         self.setStyleSheet("background:#FFFFFF;")
         self.result_text = ""
+        # 嵌入到悬浮窗里当普通控件用时置 True：确定/取消不再把自己藏起来
+        self.embedded = False
 
         tokens = split_words(text)
         lay = QVBoxLayout(self)
@@ -391,6 +393,16 @@ class BurstDialog(QDialog):
         self._set_preview("")
         self._update_count()
 
+    def set_text(self, text: str) -> None:
+        """换一条文本重新炸（悬浮窗复用同一个大爆炸面板时调用）。"""
+        self._text = text or ""
+        self.result_text = ""
+        self.btn_word.setChecked(True)
+        self.btn_char.setChecked(False)
+        self.canvas.set_tokens(split_words(self._text) if self._text.strip() else [])
+        self._set_preview("")
+        self._update_count()
+
     def _restore_geometry(self) -> None:
         """恢复上次的位置和大小。窗口跑到屏幕外（换过显示器）就忽略。"""
         try:
@@ -420,7 +432,10 @@ class BurstDialog(QDialog):
     def done(self, r: int) -> None:
         # accept / reject / 点关闭 都会走到这里
         self._save_geometry()
+        embedded = bool(getattr(self, "embedded", False))
         super().done(r)
+        if embedded:
+            self.show()      # 嵌入悬浮窗时不能把自己隐藏掉
 
     def _save_text_font_size(self, px: int) -> None:
         if self.cfg is None:

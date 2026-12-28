@@ -21,6 +21,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
+from ..colors import color_of_text
 from ..config import CONFIG, Config
 from ..db import KIND_FILES, KIND_FOLDER, KIND_IMAGE, KIND_TEXT, Item
 from ..storage import abs_path
@@ -459,6 +460,17 @@ class ItemDelegate(QStyledItemDelegate):
                 painter.setBrush(Qt.NoBrush)
                 x += fw + 5
                 avail -= fw + 5
+            elif item.kind == KIND_TEXT and color_of_text(item.content) is not None:
+                # 颜色代码：标题前画一个小色块
+                col = color_of_text(item.content)
+                sz = 16
+                sq = QRect(x, rect.top() + (rect.height() - sz) // 2, sz, sz)
+                painter.setPen(QPen(QColor("#FFFFFF") if selected else QColor("#C9D0D8"), 1))
+                painter.setBrush(col)
+                painter.drawRoundedRect(sq, 3, 3)
+                painter.setBrush(Qt.NoBrush)
+                x += sz + 6
+                avail -= sz + 6
             elif item.is_html:
                 # 富文本例外：粘出去是带格式的，跟纯文本结果不一样，
                 # 别的东西都省了，这个标记得留着
@@ -510,10 +522,13 @@ class ItemDelegate(QStyledItemDelegate):
                 painter.setPen(QColor("#3A1A00"))      # 橙底上用深棕副标题才看得清
             else:
                 painter.setPen(QColor("#8A8A8A"))
+            sub_txt = item.subtitle()
+            if item.kind == KIND_TEXT and color_of_text(item.content) is not None:
+                sub_txt = "颜色 · " + sub_txt
             painter.drawText(
                 QRect(content_x, y + 2, avail, fm_s.height()),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                fm_s.elidedText(item.subtitle(), Qt.ElideRight, avail),
+                fm_s.elidedText(sub_txt, Qt.ElideRight, avail),
             )
 
     def _draw_kind_icon(self, painter: QPainter, x: int, rect: QRect, item: Item,
@@ -535,6 +550,17 @@ class ItemDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(QRect(x, y, max(10, int(size * 0.5)), 8), 2, 2)
             painter.setBrush(Qt.NoBrush)
             return body.right()
+
+        # 1.5) 颜色代码：直接画出这个颜色的色块（白/浅色块加细边框）
+        if item.kind == KIND_TEXT:
+            col = color_of_text(item.content)
+            if col is not None:
+                sq = box.adjusted(2, 2, -2, -2)
+                painter.setPen(QPen(QColor("#FFFFFF") if selected else QColor("#C9D0D8"), 1))
+                painter.setBrush(col)
+                painter.drawRoundedRect(sq, 4, 4)
+                painter.setBrush(Qt.NoBrush)
+                return box.right()
 
         # 2) 富文本：蓝底白字 HTML
         if item.kind == KIND_TEXT and item.is_html:

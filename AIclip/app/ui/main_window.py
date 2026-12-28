@@ -44,9 +44,11 @@ from .picker import QuickPicker
 from .item_delegate import ROLE_ITEM, SLOT_CHARS, ItemDelegate
 from .peek import ItemPeek
 from .preview import PreviewWindow
+from .image_viewer import ImageViewerWindow
 from .settings_dialog import SettingsDialog
 from .burst_view import BurstDialog
 from .time_filter import TimeFilterDialog
+from .tag_dialog import TagDialog, normalize_tags
 
 # 类型过滤栏里「星标」那个按钮的标记值。真实的 kind 只到 4，
 # 这里用一个不会撞车的数当虚拟类型，_query_args 里翻译成 starred_only
@@ -528,6 +530,16 @@ class MainWindow(QMainWindow):
         self._peek_timer.setSingleShot(True)
         self._peek_timer.setInterval(int(self.cfg["preview_hover_delay"]))
         self._peek_timer.timeout.connect(self._show_peek)
+        # 鼠标从条目移向浮窗的过渡时间：到点还没进浮窗才收起
+        self._peek_leave_timer = QTimer(self)
+        self._peek_leave_timer.setSingleShot(True)
+        self._peek_leave_timer.timeout.connect(self._hide_peek_if_away)
+        self.peek.mouse_entered.connect(self._on_peek_mouse_entered)
+        self.peek.mouse_left.connect(self._on_peek_mouse_left)
+        self.peek.activated.connect(self._on_peek_activated)
+        self.peek.edited.connect(self._on_peek_edited)
+        self.peek.burst_copy.connect(self._on_peek_burst_copy)
+        self.peek.burst_ok.connect(self._on_peek_burst_ok)
 
         self._build_ui()
         self._build_actions()
@@ -535,6 +547,7 @@ class MainWindow(QMainWindow):
 
         # 大图预览窗按需创建（见 preview_current），启动时不占这 2.3MB
         self.preview: PreviewWindow | None = None
+        self.image_viewer: ImageViewerWindow | None = None
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -713,8 +726,16 @@ class MainWindow(QMainWindow):
         ):
             self.kind_bar.addTab(label)
             self.kind_bar.setTabData(i, val)
+            if val == FILTER_STARRED:
+                self._star_tab_index = i
         self.kind_bar.setCurrentIndex(0)
         self.kind_bar.currentChanged.connect(lambda _: self.reload())
+        # 星标过滤的标签：空 = 看全部星标；有值 = 只看星标到该标签的条目
+        self._star_filter_tag = ""
+        self._star_filter_default = False   # True = 只看「默认星标」（没分类标签的）
+        self._star_tab_index = -1
+        # 再点一次已选中的「星标」也要弹标签下拉，所以用 tabBarClicked
+        self.kind_bar.tabBarClicked.connect(self._on_kind_tab_clicked)
         root.addWidget(self.kind_bar)
         root.addWidget(self._hsep("#CFD9E3"))
 
@@ -1175,6 +1196,9 @@ class MainWindow(QMainWindow):
             "kinds": kinds,
             "starred_only": starred,
             "disk_only": disk_only,
+            "star_tag": (getattr(self, "_star_filter_tag", "") if starred else ""),
+            "star_untagged": (bool(getattr(self, "_star_filter_default", False))
+                              if starred else False),
             "order_newest": bool(self.cfg["newest_on_top"]),
         }
 
@@ -1205,7 +1229,9 @@ class MainWindow(QMainWindow):
             self._total = self.library.count_all(
                 text=self._args["text"], kinds=self._args["kinds"],
                 starred_only=self._args["starred_only"],
-                disk_only=self._args["disk_only"])
+                disk_only=self._args["disk_only"],
+                star_tag=self._args.get("star_tag", ""),
+                star_untagged=self._args.get("star_untagged", False))
             items = self.library.query_all(**self._args, limit=10000, offset=0)
             self._all_items = items
             self._roots = items
@@ -1222,7 +1248,9 @@ class MainWindow(QMainWindow):
             self._total = self.db.count_filtered(
                 text=self._args["text"], kinds=self._args["kinds"],
                 starred_only=self._args["starred_only"],
-                disk_only=self._args["disk_only"])
+                disk_only=self._args["disk_only"],
+                star_tag=self._args.get("star_tag", ""),
+                star_untagged=self._args.get("star_untagged", False))
             items = self.db.query(**self._args, limit=10000, offset=0)
             # 单库视图也要打上库名：不同库的 id 会重复，
             # 「刚取用的那条」标红是按 (库, id) 认的，不打就会标错行
@@ -2093,16 +2121,102 @@ class MainWindow(QMainWindow):
         """
         if not idx.isValid():
             self._hover_index = None
-            self.peek.hide_peek()
+            if self.peek.isVisible():
+                if self.peek.mouse_inside():
+                    return
+                # 鼠标正从条目移向浮窗：给它一点时间，别立刻消失
+                self._peek_leave_timer.start(260)
             return
         if (self._hover_index is not None and idx.isValid()
                 and idx.row() == self._hover_index.row()):
             return          # 同一行重复触发（hovered 和 entered 都发了）
+        self._peek_leave_timer.stop()
         self._hover_index = idx
         if self.peek.isVisible():
             self._show_peek()
         else:
             self._peek_timer.start()
+
+    def _on_peek_edited(self, item, new_text: str) -> None:
+        """悬浮窗「文本」模式里保存：写库并刷新列表。"""
+        if item is None or not item.id:
+            return
+        text = str(new_text or "")
+        first = (text.strip().splitlines() or [""])[0][:200]
+        fields = {"content": text, "title": first, "html": "", "is_html": 0}
+        try:
+            fields["hash"] = storage.text_hash(text)
+        except Exception:
+            pass
+        try:
+            self._db_for(item).update_item(item.id, **fields)
+        except Exception:
+            logging.exception("保存悬浮窗编辑失败")
+            return
+        self.peek.hide_peek()
+        self.reload()
+        self.status.showMessage("已保存修改", 2000)
+
+    def _on_peek_burst_copy(self, item, text: str) -> None:
+        """悬浮窗大爆炸里点「复制」：存历史并写剪贴板，浮窗不关。"""
+        if item is None or not str(text or "").strip():
+            return
+        self._save_text_item_and_copy(text, item, "已复制并存入历史")
+
+    def _on_peek_burst_ok(self, item, text: str) -> None:
+        """悬浮窗大爆炸里点「确定」：存历史并写剪贴板，收起浮窗。"""
+        if item is not None and str(text or "").strip():
+            self._save_text_item_and_copy(text, item,
+                                          "已炸开拼好：已复制并存入历史")
+        self.peek.hide_peek()
+
+    def _image_items_in_list(self) -> list[Item]:
+        """当前列表里的所有图片条目（给大图查看窗口的上一张/下一张用）。"""
+        out: list[Item] = []
+        try:
+            n = self.model.rowCount()
+            for i in range(n):
+                it = self.model.item_at(i)
+                if it is not None and it.kind == KIND_IMAGE:
+                    out.append(it)
+        except Exception:
+            pass
+        return out
+
+    def _open_image_viewer(self, item) -> None:
+        """打开独立大图查看窗口（参考 KwikPaste：缩放/旋转/复制/另存/切换）。"""
+        if item is None or item.kind != KIND_IMAGE:
+            return
+        if self.image_viewer is None:
+            self.image_viewer = ImageViewerWindow(self.cfg)
+        items = self._image_items_in_list()
+        self.image_viewer.show_item(item, items)
+        self.peek.hide_peek()
+
+    def _on_peek_activated(self, item) -> None:
+        """点悬浮窗里的图片 → 打开独立大图查看窗口。"""
+        if item is None:
+            return
+        if item.kind == KIND_IMAGE:
+            self._open_image_viewer(item)
+
+    def _on_peek_mouse_entered(self) -> None:
+        self._peek_leave_timer.stop()
+        self._peek_timer.stop()
+
+    def _on_peek_mouse_left(self) -> None:
+        # 鼠标离开浮窗：没停在任何条目上就准备收起；停回条目则由悬停逻辑接管
+        if self._hover_index is None and self.peek.isVisible():
+            self._peek_leave_timer.start(120)
+
+    def _hide_peek_if_away(self) -> None:
+        if not self.peek.isVisible():
+            return
+        if self.peek.mouse_inside():
+            return
+        if self._hover_index is not None:
+            return          # 鼠标又回到某条目上了
+        self.peek.hide_peek()
 
     def _show_peek(self) -> None:
         if not self.cfg.get("preview_on_hover", True):
@@ -2158,10 +2272,15 @@ class MainWindow(QMainWindow):
             else:
                 self.burst_current()
             return True
-        if (view is not None and obj is view.viewport()
-                and ev.type() in (QEvent.Leave, QEvent.Wheel)):
-            if peek is not None:
-                peek.hide_peek()
+        if view is not None and obj is view.viewport():
+            if ev.type() == QEvent.Wheel:
+                if peek is not None:
+                    peek.hide_peek()
+            elif ev.type() == QEvent.Leave:
+                # 移到浮窗上时不收；离开视口先给过渡时间
+                if (peek is not None and peek.isVisible()
+                        and not peek.mouse_inside()):
+                    self._peek_leave_timer.start(260)
         if (obj is not None and isinstance(obj, QMenu)
                 and bool(obj.property("cd_paste_menu"))
                 and ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Space):
@@ -2220,8 +2339,12 @@ class MainWindow(QMainWindow):
                     top.hide()
                 return True
         if obj is self and ev.type() == QEvent.WindowDeactivate:
-            # 失去焦点（切去别的程序）时把悬停预览收掉，别留在屏幕上
-            if peek is not None:
+            # 失去焦点（切去别的程序）时把悬停预览收掉，别留在屏幕上。
+            # 但点在悬浮窗本身（切换原文/大爆炸/文本、拖选文字）也会让主窗口失焦，
+            # 这时浮窗不能收，否则一点按钮浮窗就没了
+            if peek is not None and peek.isVisible():
+                if peek.mouse_inside() or peek.isActiveWindow():
+                    return False
                 peek.hide_peek()
         # 顶部「当前剪贴板」条：跟列表条目一样，移上去弹浮窗看全文/图/文件清单
         if strip is not None and obj is strip:
@@ -2283,6 +2406,9 @@ class MainWindow(QMainWindow):
     def preview_current(self) -> None:
         item = self._current_item()
         if item:
+            if item.kind == KIND_IMAGE:
+                self._open_image_viewer(item)
+                return
             if self.preview is None:
                 # 懒建：这个窗口 2.3MB，只在真按 F8 时才需要
                 self.preview = PreviewWindow()
@@ -2709,6 +2835,176 @@ class MainWindow(QMainWindow):
         self.switch_to_library(HISTORY)
         self.status.showMessage(note if ok else "已存进历史，但写入剪贴板失败", 4000)
 
+    def _tag_db(self):
+        """当前用于统计/保存标签的库。"""
+        return self.db
+
+    def edit_tags(self) -> None:
+        """右键「设置标签…」：多选时给选中的整批记录设置同一组标签。"""
+        items = self._selected_items()
+        if not items:
+            it = self._current_item()
+            items = [it] if it else []
+        if not items:
+            return
+        try:
+            all_tags = [t for t, _ in self.db.all_tags()]
+        except Exception:
+            all_tags = []
+        first_tags = items[0].tag_list()
+        dlg = TagDialog(all_tags, first_tags, len(items), self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        tags = dlg.tags()
+        raw = ",".join(tags)
+        for it in items:
+            try:
+                self._db_for(it).update_item(it.id, tags=raw)
+                it.tags = raw
+            except Exception:
+                logging.exception("保存标签失败 id=%s", it.id)
+        ids = {it.id for it in items}
+        self.reload()
+        # 刷新后把原来选的这批重新选上
+        sel = self.view.selectionModel()
+        sel.clearSelection()
+        first = None
+        for i in range(self.model.rowCount()):
+            it = self.model.item_at(i)
+            if it and it.id in ids:
+                idx = self.model.index(i, 0)
+                sel.select(idx, QItemSelectionModel.Select | QItemSelectionModel.Rows)
+                if first is None:
+                    first = idx
+        if first is not None:
+            self.view.setCurrentIndex(first)
+        self.status.showMessage(
+            ("已设置标签：" + "、".join(tags)) if tags else "已清空标签",
+            2500)
+
+    def _on_kind_tab_clicked(self, index: int) -> None:
+        """点「星标」分类页时弹出标签下拉，可进一步按标签过滤星标。"""
+        if self.kind_bar.tabData(index) == FILTER_STARRED:
+            QTimer.singleShot(0, self._show_star_filter_menu)
+
+    def _show_star_filter_menu(self) -> None:
+        """星标下拉菜单：全部星标 + 各标签（带星标条数）。"""
+        try:
+            all_tags = [t for t, _ in self.db.all_tags()]
+            counts = dict(self.db.star_tags())
+        except Exception:
+            all_tags, counts = [], {}
+        tags = list(dict.fromkeys(list(counts.keys()) + all_tags))
+        try:
+            default_n = self.db.star_default_count()
+        except Exception:
+            default_n = 0
+        m = QMenu(self)
+        a_all = m.addAction("全部星标")
+        a_all.setCheckable(True)
+        a_all.setChecked(not self._star_filter_tag and not self._star_filter_default)
+        a_all.triggered.connect(lambda: self._set_star_filter(""))
+        a_def = m.addAction(f"默认星标  ({default_n})")
+        a_def.setCheckable(True)
+        a_def.setChecked(bool(self._star_filter_default))
+        a_def.triggered.connect(
+            lambda: self._set_star_filter("", default=True))
+        if tags:
+            m.addSeparator()
+            for t in tags:
+                act = m.addAction(f"{t}  ({counts.get(t, 0)})")
+                act.setCheckable(True)
+                act.setChecked(self._star_filter_tag == t and not self._star_filter_default)
+                act.triggered.connect(lambda _=False, tt=t: self._set_star_filter(tt))
+        idx = self._star_tab_index if self._star_tab_index >= 0 else self.kind_bar.currentIndex()
+        m.exec(self.kind_bar.mapToGlobal(
+            self.kind_bar.tabRect(idx).bottomLeft()))
+
+    def _set_star_filter(self, tag: str, default: bool = False) -> None:
+        self._star_filter_tag = tag or ""
+        self._star_filter_default = bool(default) and not self._star_filter_tag
+        if self._star_tab_index >= 0:
+            if self._star_filter_default:
+                label = "星标:默认"
+            elif self._star_filter_tag:
+                label = f"星标:{self._star_filter_tag}"
+            else:
+                label = "星标"
+            self.kind_bar.setTabText(self._star_tab_index, label)
+        self.reload()
+
+    def _star_with_tag(self, tag: str) -> None:
+        """右键「星标」子菜单点某个标签：把选中条目星标到该标签（再点一次取消）。"""
+        items = self._selected_items()
+        if not items:
+            it = self._current_item()
+            items = [it] if it else []
+        if not items:
+            return
+        same = all(it.starred and (it.star_tag or "") == tag for it in items)
+        for it in items:
+            db = self._db_for(it)
+            if same:
+                db.update_item(it.id, starred=0, star_tag="")
+                it.starred = 0
+                it.star_tag = ""
+            else:
+                db.update_item(it.id, starred=1, star_tag=tag)
+                it.starred = 1
+                it.star_tag = tag
+        ids = {it.id for it in items}
+        self.reload()
+        sel = self.view.selectionModel()
+        sel.clearSelection()
+        first = None
+        for i in range(self.model.rowCount()):
+            it = self.model.item_at(i)
+            if it and it.id in ids:
+                idx = self.model.index(i, 0)
+                sel.select(idx, QItemSelectionModel.Select | QItemSelectionModel.Rows)
+                if first is None:
+                    first = idx
+        if first is not None:
+            self.view.setCurrentIndex(first)
+        self.status.showMessage(
+            f"已取消星标 {len(ids)} 条" if same else f"已星标到「{tag}」 {len(ids)} 条",
+            2000)
+
+    def _star_submenu(self, m: QMenu) -> None:
+        """右键菜单里的「星标」子菜单：列出已设置的标签，点了就星标到该标签。"""
+        sub = m.addMenu("星标")
+        try:
+            tags = [t for t, _ in self.db.all_tags()]
+        except Exception:
+            tags = []
+        items = self._selected_items()
+        if not items:
+            it = self._current_item()
+            items = [it] if it else []
+        cur_tag = items[0].star_tag if items else ""
+        # 条目自己挂的标签也列上（防止全局统计漏了）
+        for it in items:
+            for t in it.tag_list():
+                if t not in tags:
+                    tags.append(t)
+        act_def = sub.addAction("默认星标")
+        act_def.setCheckable(True)
+        act_def.setChecked(any(it.starred and not (it.star_tag or "") for it in items))
+        act_def.triggered.connect(lambda: self._star_with_tag(""))
+        if tags:
+            for t in tags:
+                act = sub.addAction(t)
+                act.setCheckable(True)
+                act.setChecked(bool(cur_tag) and cur_tag == t)
+                act.triggered.connect(lambda _=False, tt=t: self._star_with_tag(tt))
+        else:
+            sub.addSeparator()
+            a = sub.addAction("（还没有标签，先用「设置标签…」）")
+            a.setEnabled(False)
+        if any(it.starred for it in items):
+            sub.addSeparator()
+            sub.addAction("取消星标", self.toggle_star)
+
     def toggle_star(self) -> None:
         """加/取消星标。多选时整批一起处理。
 
@@ -2723,7 +3019,7 @@ class MainWindow(QMainWindow):
 
         starred = 1 if not all(it.starred for it in items) else 0
         for it in items:
-            self._db_for(it).update_item(it.id, starred=starred)
+            self._db_for(it).update_item(it.id, starred=starred, star_tag="")
 
         # 刷新后把这一批重新选上，别让用户「选完就散了」
         ids = {it.id for it in items}
@@ -3609,7 +3905,8 @@ class MainWindow(QMainWindow):
         sub.addAction("文本", lambda: self.create_snippet("text"))
         sub.addAction("丰富文本 (RTF)", lambda: self.create_snippet("rtf"))
         sub.addAction("剪辑", lambda: self.create_snippet("clip"))
-        m.addAction("星标", self.toggle_star)
+        self._star_submenu(m)
+        m.addAction("设置标签…", self.edit_tags)
         if not in_history:
             m.addSeparator()
             m.addAction("折叠全部", lambda: self.collapse_all(False))
