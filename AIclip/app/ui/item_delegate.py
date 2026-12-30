@@ -436,11 +436,11 @@ class ItemDelegate(QStyledItemDelegate):
         avail -= x2 - x
         x = x2
 
-        # 1) 缩略图（宽度不超过列表可用宽度）
+        # 1) 缩略图（宽度不超过列表可用宽度：要扣掉左侧行号/树形占掉的宽度）
         pm = self._load_thumb(item, self._thumb_h())
         if pm is not None:
-            max_w = rect.width() - pad * 2
-            if pm.width() > max_w:
+            max_w = rect.right() - pad - x
+            if max_w > 0 and pm.width() > max_w:
                 pm = pm.scaledToWidth(max_w, Qt.SmoothTransformation)
             box = QRect(x, y, pm.width(), pm.height())
             painter.fillRect(box, QColor("#FAFAFA"))
