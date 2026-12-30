@@ -11,7 +11,8 @@ ClipboardFusion https://www.clipboardfusion.com/ 的宏处理功能
 
 界面丑不拉几但纯粹且实用WIN剪贴板工具
 
-<img width="931" height="860" alt="image" src="https://github.com/user-attachments/assets/f1d3fd38-38cb-4c7d-bed8-e8f42001b251" />
+<img width="1046" height="943" alt="image" src="https://github.com/user-attachments/assets/f15aca78-e165-4c62-aead-f9d71c70c31a" />
+
 
 
 
