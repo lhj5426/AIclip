@@ -731,15 +731,21 @@ class Database:
         self.conn.commit()
 
     def delete_items(self, ids: Iterable[int]) -> list[str]:
-        """删除记录，返回需要清理的图片文件路径。"""
+        """删除记录，返回需要清理的图片文件路径。
+
+        星标条目在这里兜底保护：SQL 层只删 starred=0 的，任何调用方都删不掉星标。
+        """
         ids = list(ids)
         if not ids:
             return []
         marks = ",".join("?" * len(ids))
         rows = self.conn.execute(
-            f"SELECT img_path, thumb_path FROM items WHERE id IN ({marks})", ids
+            f"SELECT img_path, thumb_path FROM items WHERE id IN ({marks}) AND starred=0",
+            ids,
         ).fetchall()
-        self.conn.execute(f"DELETE FROM items WHERE id IN ({marks})", ids)
+        self.conn.execute(
+            f"DELETE FROM items WHERE id IN ({marks}) AND starred=0", ids
+        )
         self.conn.commit()
         return _collect_paths(rows)
 

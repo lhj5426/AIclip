@@ -2773,10 +2773,16 @@ class MainWindow(QMainWindow):
         items = self._selected_items()
         if not items:
             return
+        # 星标条目受保护，不能直接删：要先取消星标（跟清空/自动裁剪保留星标一致）
+        protected = [it for it in items if it.starred]
+        todo = [it for it in items if not it.starred]
+        if not todo:
+            self.status.showMessage("星标条目不能删除，先取消星标", 3000)
+            return
         row = self.view.currentIndex().row()
         # 跨库搜索时选中的条目来自不同库，得按库分组删
         by_db: dict[str, list[int]] = {}
-        for it in items:
+        for it in todo:
             by_db.setdefault(it.db_file or self.library.current_name, []).append(it.id)
         paths: list[str] = []
         for name, ids in by_db.items():
@@ -2788,6 +2794,9 @@ class MainWindow(QMainWindow):
         self.reload()
         if self.model.rowCount():
             self.view.setCurrentIndex(self.model.index(min(row, self.model.rowCount() - 1), 0))
+        if protected:
+            self.status.showMessage(
+                f"已跳过 {len(protected)} 条星标条目（先取消星标才能删）", 3000)
 
     def to_simplified_item(self) -> None:
         """把当前这条转成简体，并在历史里新增一条转换结果。
