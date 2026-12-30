@@ -15,28 +15,35 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, QSize, Qt
+import os
+
+from PySide6.QtCore import QFileInfo, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap,
 )
-from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from PySide6.QtWidgets import (
+    QFileIconProvider, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+)
 
 from ..colors import color_of_text
 from ..config import CONFIG, Config
 from ..db import KIND_FILES, KIND_FOLDER, KIND_IMAGE, KIND_TEXT, Item
+from .. import winutil
 from ..storage import abs_path
 
 ROLE_ITEM = Qt.UserRole + 1
 
 TEXT_ROW_H = 48
 GAP = 4                     # 图片行三段的间距
+# 卡片样式：条目之间留缝，画成圆角卡片
+CARD_MX = 5                 # 卡片左右外边距
+CARD_MY = 2                 # 卡片上下外边距（行间距 = 2 * CARD_MY）
+CARD_R = 6                  # 圆角半径
+CARD_GAP_BG = QColor("#E9EDF2")   # 卡片之间的底色
 STAR_COLOR = QColor("#E8A33D")
 
-# 列表左侧的序号标签。前 10 个对应数字键 1~9、0，之后按键盘布局排字母
-# （qwertyuiop / asdfghjkl / zxcvbnm），和旧版 Clipdiary 一致，
-# 方便瞄一眼就知道该按哪个键取用。超过 36 条的部分不再标号。
-SLOT_CHARS = "1234567890" + "qwertyuiop" + "asdfghjkl" + "zxcvbnm"
-SLOT_W = 16                 # 纯文字序号占的宽度
+# 列表左侧的行号（纯显示，按当前列表可见行从 1 开始，所有条目都编号）
+SLOT_W = 16                 # 行号最小宽度（实际按当前列表最大行号位数动态放宽）
 SLOT_GAP = 4
 SLOT_COLOR = QColor("#0000FF")      # 序号：纯蓝
 
@@ -73,6 +80,8 @@ class ItemDelegate(QStyledItemDelegate):
         self.seq_anchor_id = 0
         self.seq_anchor_color: QColor | None = None
         self.seq_progress_ids: set[int] = set()
+        # 来源程序图标缓存：进程名 -> QPixmap（找不到就是 None）
+        self._app_icon_cache: dict[str, QPixmap | None] = {}
 
     # ------------------------------------------------------------ 已取用标记
     def mark_copied(self, items) -> None:
@@ -109,6 +118,30 @@ class ItemDelegate(QStyledItemDelegate):
                 or (self.seq_anchor_color is not None
                     and iid == int(self.seq_anchor_id)))
 
+    # ------------------------------------------------------------ 来源程序图标
+    def _app_icon(self, app: str) -> QPixmap | None:
+        """取来源程序的图标（按进程名找正在运行的 exe，读它的图标）。"""
+        key = os.path.basename(str(app or "").strip()).lower()
+        if key.endswith(".exe"):
+            key = key[:-4]
+        if not key:
+            return None
+        if key in self._app_icon_cache:
+            return self._app_icon_cache[key]
+        pm: QPixmap | None = None
+        try:
+            path = winutil.process_exe_by_name(key)
+            if path:
+                icon = QFileIconProvider().icon(QFileInfo(path))
+                if not icon.isNull():
+                    pm = icon.pixmap(24, 24)
+                    if pm.isNull():
+                        pm = None
+        except Exception:
+            pm = None
+        self._app_icon_cache[key] = pm
+        return pm
+
     # ------------------------------------------------------------ 字体
     def _fonts(self):
         """缓存字体与度量，sizeHint 每行都会被调用，不能每次重建。"""
@@ -134,13 +167,14 @@ class ItemDelegate(QStyledItemDelegate):
         if self.cfg["compact_mode"]:
             # 精简模式没有副标题那两行，图片行只剩缩略图
             if self._is_image_row(item):
-                return self._quantize(pad * 2 + self._thumb_h(), unit)
+                return pad * 2 + self._thumb_h() + CARD_MY * 2
             return unit
         if self._is_image_row(item):
             # 分辨率挪到下面那行去了，这里只剩缩略图 + 一行说明
+            # 不再向上取整到文本行高整数倍，否则多出来的空白全堆在底部
             _, _, _, fm_s = self._fonts()
-            return self._quantize(pad + self._thumb_h() + GAP + fm_s.height() + pad,
-                                  unit)
+            return (pad + self._thumb_h() + GAP + fm_s.height() + pad
+                    + CARD_MY * 2)
         return TEXT_ROW_H
 
     @staticmethod
@@ -208,39 +242,63 @@ class ItemDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
 
+        # 卡片样式：先在整行铺底色，再缩进 CARD_MX/CARD_MY 画圆角卡片
+        painter.fillRect(rect, CARD_GAP_BG)
+        if item is None:
+            painter.restore()
+            return
+        card = rect.adjusted(CARD_MX, CARD_MY, -CARD_MX, -CARD_MY)
+        if card.width() <= 4 or card.height() <= 4:
+            painter.restore()
+            return
+
         seq_colored = self._seq_colored(item)
         seq_prog = bool(item is not None and item.id
                         and int(item.id) in self.seq_progress_ids)
         seq_anchor = bool(item is not None and item.id and not seq_prog
                           and self.seq_anchor_color is not None
                           and int(item.id) == int(self.seq_anchor_id))
+        # 只标「刚取用的那些」，不是所有用过的都标
+        copied = (bool(self.cfg["highlight_pasted"])
+                  and (item.db_file, item.id) in self.copied_keys)
         # 连续粘贴颜色优先（跟小窗口一致）：进度 #FF9966 > 锚点绿/紫 > 选中蓝
+        border: QColor | None
+        border_w = 1
         if seq_prog:
-            painter.fillRect(rect, QColor("#FF9966"))
+            bg = QColor("#FF9966")
+            border = None
         elif seq_anchor:
-            painter.fillRect(rect, self.seq_anchor_color)
+            bg = self.seq_anchor_color
+            border = None
         elif selected:
-            painter.fillRect(rect, SEL_BG)
+            bg = SEL_BG
+            border = QColor("#005FB8")
         elif item is not None and item.macro_generated:
-            painter.fillRect(rect, MACRO_BG)
+            bg = MACRO_BG
+            border = None
         elif hovered:
-            painter.fillRect(rect, QColor("#F2F6FA"))
+            bg = QColor("#F3F8FF")
+            border = QColor("#A9C7E8")
         else:
-            painter.fillRect(rect, QColor("#FFFFFF"))
+            bg = QColor("#FFFFFF")
+            border = QColor("#D9E0E8")
+        if copied:
+            # 刚取用的条目：卡片整圈红色描边（不再左侧加红条，免得压住序号）
+            border = COPIED_COLOR
+            border_w = 2
+        inset = border_w / 2.0
+        painter.setPen(QPen(border, border_w) if border is not None else Qt.NoPen)
+        painter.setBrush(bg)
+        painter.drawRoundedRect(QRectF(card).adjusted(inset, inset, -inset, -inset),
+                                CARD_R, CARD_R)
+        painter.setBrush(Qt.NoBrush)
 
-        if item is None:
-            painter.restore()
-            return
+        rect = card
 
         pad = int(self.cfg["row_padding"])
         title_font, sub_font, fm_t, fm_s = self._fonts()
 
         color = QColor("#1A1A1A")
-        # 只标「刚取用的那些」，不是所有用过的都标：
-        # 全标的话整列泛红，反而分不出刚才复制的是哪条（旧版也是这样）。
-        # 多选复制时会同时标多条，所以是集合membership。
-        copied = (bool(self.cfg["highlight_pasted"])
-                  and (item.db_file, item.id) in self.copied_keys)
         if seq_colored:
             color = QColor("#1A1A1A")        # 连续粘贴色底上用深色字
         elif copied and item.macro_generated:
@@ -250,19 +308,22 @@ class ItemDelegate(QStyledItemDelegate):
             color = QColor(self.cfg["highlight_color"] or COPIED_COLOR)
         if selected and not seq_colored:
             # 选中时整行反白，红字在蓝底上看不清，让位给白色；
-            # 但为了还能认出「这条就是刚复制的」，左侧补一条红杠
+            # 但为了还能认出「这条就是刚复制的」，卡片红描边还在
             color = SEL_FG
+        # 富文本（is_html）改用紫色标题标记：图标换成来源程序图标后，
+        # 靠这个颜色一眼能看出这条是带格式的富文本
+        if (item.kind == KIND_TEXT and item.is_html
+                and not seq_colored and not copied and not selected
+                and not item.macro_generated):
+            color = QColor("#9457EB")
 
-        if copied:
-            # 左边一条 3px 红杠：不管选没选中都看得见这条是刚取用的
-            painter.fillRect(QRect(rect.left(), rect.top(), 3, rect.height()),
-                             COPIED_COLOR)
 
         slot = item.slot
 
         if self._is_image_row(item):
             self._paint_image_row(painter, rect, item, pad, title_font,
-                                  sub_font, fm_t, fm_s, color, slot, selected, copied)
+                                  sub_font, fm_t, fm_s, color, slot, selected,
+                                  copied)
         else:
             self._paint_text_row(painter, rect, item, pad, title_font,
                                  sub_font, fm_t, fm_s, color, slot, selected)
@@ -275,35 +336,24 @@ class ItemDelegate(QStyledItemDelegate):
                 QRect(rect.right() - 20, rect.top() + pad, 16, 16),
                 Qt.AlignCenter, "★",
             )
-
-        # 分隔线（选中行是整块深蓝，再压一条浅灰线会显得很脏）
-        if not selected:
-            painter.setPen(QPen(QColor("#EEEEEE"), 1))
-            painter.drawLine(rect.left() + 6, rect.bottom(), rect.right() - 6, rect.bottom())
         painter.restore()
 
     # ------------------------------------------------------------ 序号标签
     def _draw_slot(self, painter: QPainter, x: int, y: int, h: int, ch: str,
                    font: QFont, selected: bool = False) -> int:
-        """画行首序号。返回右边界。
+        """画行首行号（纯数字，右对齐，蓝色）。返回右边界。
 
-        未选中：深蓝文字。
-        选中：套一个白色小方块，数字反成深蓝 —— 旧版 Clipdiary 就是这样，
-        深蓝底上直接放白字会糊在一起，看不出序号边界。
+        不加白底方块：选中时也直接画在卡片底色上，保持干净。
+        宽度按这一行数字自己的位数走：1 位数窄、「7043」这种 4 位数宽。
         """
-        if selected:
-            box_h = min(18, max(14, h - 4))
-            box = QRect(x, y + (h - box_h) // 2, SLOT_W - 1, box_h)
-            painter.fillRect(box, QColor("#FFFFFF"))
-            painter.setFont(font)
-            painter.setPen(SLOT_COLOR)
-            painter.drawText(box, Qt.AlignCenter, ch.upper())
-            return x + SLOT_W
+        digits = max(1, len(ch))
+        width = max(SLOT_W, QFontMetrics(font).horizontalAdvance("0") * digits + 8)
         painter.setFont(font)
-        painter.setPen(SLOT_COLOR)
-        painter.drawText(QRect(x, y, SLOT_W, h),
-                         Qt.AlignLeft | Qt.AlignVCenter, ch.upper())
-        return x + SLOT_W
+        # 深蓝选中底上蓝字看不清，改用白色；依然不加白底方块
+        painter.setPen(QColor("#FFFFFF") if selected else SLOT_COLOR)
+        painter.drawText(QRect(x, y, width - 2, h),
+                         Qt.AlignRight | Qt.AlignVCenter, ch)
+        return x + width
 
     # ------------------------------------------------------------ 树形标记
     def _draw_tree_marks(self, painter: QPainter, x: int, rect: QRect, item: Item,
@@ -351,6 +401,7 @@ class ItemDelegate(QStyledItemDelegate):
     def _paint_image_row(self, painter, rect, item, pad, title_font,
                          sub_font, fm_t, fm_s, color, slot: str = "",
                          selected: bool = False, copied: bool = False) -> None:
+        seq_colored = self._seq_colored(item)
         x = rect.left() + pad
         avail = rect.width() - pad * 2 - (16 if item.starred else 0)
 
@@ -377,9 +428,10 @@ class ItemDelegate(QStyledItemDelegate):
 
         # 序号贴着缩略图左侧，垂直居中
         if slot:
+            x0 = x
             x = self._draw_slot(painter, x, y, self._thumb_h(), slot, title_font,
                                 selected) + SLOT_GAP
-            avail -= SLOT_W + SLOT_GAP
+            avail -= x - x0
         x2 = self._draw_tree_marks(painter, x, rect, item, selected)
         avail -= x2 - x
         x = x2
@@ -420,6 +472,9 @@ class ItemDelegate(QStyledItemDelegate):
     def _paint_text_row(self, painter, rect, item, pad, title_font,
                         sub_font, fm_t, fm_s, color, slot: str = "",
                         selected: bool = False) -> None:
+        seq_colored = self._seq_colored(item)
+        copied = (bool(self.cfg["highlight_pasted"])
+                  and (item.db_file, item.id) in self.copied_keys)
         x = rect.left() + pad
         if slot:
             x = self._draw_slot(painter, x, rect.top(), rect.height(), slot,
@@ -497,7 +552,7 @@ class ItemDelegate(QStyledItemDelegate):
         text_right = rect.right() - pad - (16 if item.starred else 0)
         avail = max(20, text_right - content_x)
 
-        two_line = rect.height() >= 46
+        two_line = rect.height() >= 42
         block_h = fm_t.height() + (fm_s.height() + 2 if two_line else 0)
         y = rect.top() + (rect.height() - block_h) // 2
 
@@ -538,7 +593,16 @@ class ItemDelegate(QStyledItemDelegate):
         全部手绘，不用 emoji —— 中文字体缺 emoji 时会显示成方块。
         """
         size = 26
-        y = rect.top() + (rect.height() - size) // 2
+        # 图标中心对齐到文字块中心：非精简模式是「标题+副标题」两行整体，
+        # 不是整行居中，否则会比文字低半截
+        if not self.cfg["compact_mode"] and rect.height() >= 42:
+            _, _, fm_t, fm_s = self._fonts()
+            block_h = fm_t.height() + fm_s.height() + 2
+            block_top = rect.top() + (rect.height() - block_h) // 2
+            cy = block_top + block_h // 2
+        else:
+            cy = rect.center().y()
+        y = cy - size // 2
         box = QRect(x, y, size, size)
 
         # 1) 文件夹：有子项的都算（用户常拿一条普通文本当容器）
@@ -560,6 +624,20 @@ class ItemDelegate(QStyledItemDelegate):
                 painter.setBrush(col)
                 painter.drawRoundedRect(sq, 4, 4)
                 painter.setBrush(Qt.NoBrush)
+                return box.right()
+
+        # 1.8) 来源程序图标：有就优先用（比如 turbo / WorkBuddy 的图标）
+        if item.kind in (KIND_TEXT, KIND_FILES):
+            pm = self._app_icon(item.src_app)
+            if pm is not None:
+                # 高 DPI 下图标 pixmap 是物理像素，drawPixmap 按逻辑尺寸画；
+                # 用物理宽高算居中会被放大倍数带偏（图标看着偏上），
+                # 这里换算成逻辑尺寸再居中
+                dpr = pm.devicePixelRatio() or 1.0
+                lw = pm.width() / dpr
+                lh = pm.height() / dpr
+                painter.drawPixmap(int(round(x + (size - lw) / 2)),
+                                   int(round(y + (size - lh) / 2)), pm)
                 return box.right()
 
         # 2) 富文本：蓝底白字 HTML

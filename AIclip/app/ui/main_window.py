@@ -41,7 +41,7 @@ from ..zhconv import to_simplified
 from . import tips
 from .editor import RichEditor
 from .picker import QuickPicker
-from .item_delegate import ROLE_ITEM, SLOT_CHARS, ItemDelegate
+from .item_delegate import ROLE_ITEM, ItemDelegate
 from .peek import ItemPeek
 from .preview import PreviewWindow
 from .image_viewer import ImageViewerWindow
@@ -1012,13 +1012,7 @@ class MainWindow(QMainWindow):
             sc.setContext(Qt.WidgetShortcut)
             sc.activated.connect(slot)
 
-        # 序号取用：列表有焦点时按 1~0 / 字母键，直接取对应那一条。
-        # 同样挂在 view 上（WidgetShortcut），所以焦点在搜索框时
-        # 数字和字母照常输入，不会误触。
-        for row, ch in enumerate(SLOT_CHARS):
-            sc = QShortcut(QKeySequence(ch), self.view)
-            sc.setContext(Qt.WidgetShortcut)
-            sc.activated.connect(lambda r=row: self.quick_pick(r))
+        # 行号只是显示，不绑定按键取用（取用走搜索/Enter/双击/小窗）
 
     def keyPressEvent(self, e) -> None:
         """兜底拦 F2。
@@ -1241,13 +1235,13 @@ class MainWindow(QMainWindow):
             items = self.library.query_all(**self._args, limit=10000, offset=0)
             self._all_items = items
             self._roots = items
-            for i, it in enumerate(items):
+            for i, it in enumerate(items, 1):
                 it.depth = 0
                 it.has_children = False
                 it.collapsed = False
                 it.is_last = True
                 it.tree_lines = []
-                it.slot = SLOT_CHARS[i] if i < len(SLOT_CHARS) else ""
+                it.slot = str(i)
             visible = items
         else:
             # 树形结构必须一次取全：分页会把父子关系截断
@@ -1361,10 +1355,9 @@ class MainWindow(QMainWindow):
                     walk(it.id, depth + 1, lines + [not it.is_last])
 
         walk(0, 0, [])
-        # 序号只给历史库：片段库是手动整理的内容，不靠数字键取用
-        if self.library.current_name == HISTORY:
-            for i, it in enumerate(self._roots):
-                it.slot = SLOT_CHARS[i] if i < len(SLOT_CHARS) else ""
+        # 行号：当前分类/列表的每个可见条目（含子项）都编号，从 1 开始
+        for i, it in enumerate(out, 1):
+            it.slot = str(i)
         return out
 
     def _load_more(self) -> None:
@@ -1634,14 +1627,15 @@ class MainWindow(QMainWindow):
         self._all_items.insert(0, item)
         self._total = int(self._total or 0) + 1
         self._offset = self.model.rowCount()
-        # 行首序号按位置重新分配：新条目插到最上面后后面每条都要挪一位
-        for i in range(min(len(self._roots), len(SLOT_CHARS) + 1)):
-            it = self._roots[i]
-            new_slot = SLOT_CHARS[i] if i < len(SLOT_CHARS) else ""
-            if it.slot != new_slot:
-                it.slot = new_slot
-                idx = self.model.index(i, 0)
-                self.model.dataChanged.emit(idx, idx, [ROLE_ITEM])
+        # 行号是纯显示：新条目插到最上面后，后面每条行号都要 +1
+        rows = self.model._items
+        for i, it in enumerate(rows, 1):
+            it.slot = str(i)
+        if rows:
+            self.model.dataChanged.emit(
+                self.model.index(0, 0),
+                self.model.index(len(rows) - 1, 0),
+                [ROLE_ITEM])
         if bool(self.cfg["auto_select_newest"]):
             idx = self.model.index(0, 0)
             self.view.selectionModel().select(
@@ -2551,24 +2545,6 @@ class MainWindow(QMainWindow):
             self._target_hwnd = fg
         else:
             # 从任务栏点回来时前台已经是自己，退回用持续追踪到的外部窗口
-            self._target_hwnd = self._last_external_hwnd
-        self._do_paste([item])
-
-    def quick_pick(self, row: int) -> None:
-        """按行首那个序号取用：数字/字母键对应的那一条，直接粘贴。
-
-        序号只标在根节点上（子项没有编号），所以这里按 _roots 索引。
-        """
-        if not (0 <= row < len(self._roots)):
-            return
-        item = self._roots[row]
-        if not item:
-            return
-        self.view.setCurrentIndex(self.model.index(row, 0))
-        fg = winutil.foreground_hwnd()
-        if fg and winutil.window_pid(fg) != os.getpid():
-            self._target_hwnd = fg
-        else:
             self._target_hwnd = self._last_external_hwnd
         self._do_paste([item])
 
@@ -3864,7 +3840,7 @@ class MainWindow(QMainWindow):
                 # 顺序完全照库里的顺序，不把文件夹提前：编号也把文件夹算进去，
                 # 这样跟原版一致（文件夹就是列表里的一项，只是点了才展开）
                 for i, it in enumerate(kids):
-                    mark = SLOT_CHARS[i] if i < len(SLOT_CHARS) else "·"
+                    mark = str(i + 1)
                     if it.kind == KIND_FOLDER:
                         sub = m.addMenu(ic_dir, f"({mark})  {(it.title or '（未命名文件夹）')[:46]}")
                         sub.setProperty("cd_paste_menu", True)

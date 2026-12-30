@@ -54,6 +54,67 @@ def process_path(pid: int) -> str:
         kernel32.CloseHandle(h)
 
 
+def process_exe_by_name(name: str) -> str:
+    """按进程名（不含 .exe，不区分大小写）找正在运行的进程 exe 完整路径。
+
+    找不到返回空串。给列表按来源程序取图标用。
+    """
+    target = os.path.basename(str(name or "")).strip().lower()
+    if target.endswith(".exe"):
+        target = target[:-4]
+    if not target:
+        return ""
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.Process32FirstW.restype = wt.BOOL
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wt.BOOL
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snap or snap == invalid:
+            return ""
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                base = str(entry.szExeFile).lower()
+                if base.endswith(".exe"):
+                    base = base[:-4]
+                if base == target:
+                    path = process_path(int(entry.th32ProcessID))
+                    if path:
+                        return path
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        pass
+    return ""
+
+
 def process_name(pid: int, strip_ext: bool = True) -> str:
     p = process_path(pid)
     if not p:
