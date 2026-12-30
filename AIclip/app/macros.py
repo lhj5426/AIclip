@@ -83,6 +83,73 @@ ACTION_TYPES = [
 ACTION_LABEL = dict(ACTION_TYPES)
 
 
+def parse_hist_indices(val) -> list[int]:
+    """把「第几条历史」参数解析成整数列表。兼容旧版单个数字和字符串/列表。"""
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        toks = val
+    elif isinstance(val, (int, float)):
+        toks = [val]
+    else:
+        toks = re.split(r"[,，、\s]+", str(val))
+    out: list[int] = []
+    for x in toks:
+        try:
+            n = int(x)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in out:
+            out.append(n)
+    return out
+
+
+def parse_hist_refs(val) -> list[str]:
+    """解析前后缀的条目引用：纯数字 = 当前列表第几行，`#ID` = 按条目 ID。
+    返回规范化后的 token 列表（如 ["2", "#10084"]），互不重复。"""
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        toks = [str(x) for x in val]
+    elif isinstance(val, (int, float)):
+        toks = [str(int(val))]
+    else:
+        toks = re.split(r"[,，、\s]+", str(val))
+    out: list[str] = []
+    for t in toks:
+        t = str(t).strip()
+        if not t:
+            continue
+        if t.startswith("#"):
+            try:
+                n = int(t[1:])
+            except ValueError:
+                continue
+            if n > 0:
+                tok = f"#{n}"
+            else:
+                continue
+        else:
+            try:
+                n = int(t)
+            except ValueError:
+                continue
+            if n <= 0:
+                continue
+            tok = str(n)
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def ref_label(tok: str) -> str:
+    """引用在摘要里显示成什么：7 -> 第7条， #10084 -> ID#10084。"""
+    tok = str(tok)
+    if tok.startswith("#"):
+        return "ID#" + tok[1:]
+    return f"第{tok}条"
+
+
 def load_macros() -> dict:
     try:
         raw = json.loads(MACROS_PATH.read_text(encoding="utf-8"))
@@ -218,14 +285,18 @@ def action_summary(a: dict) -> str:
     if typ == "add_affix":
         pre = str(a.get("prefix", "") or "")
         suf = str(a.get("suffix", "") or "")
-        hp = int(a.get("hist_prefix", 0) or 0)
-        hs = int(a.get("hist_suffix", 0) or 0)
-        if hp > 0:
-            pre = f"第{hp}条历史"
-        if hs > 0:
-            suf = f"第{hs}条历史"
+        hp = parse_hist_refs(a.get("hist_prefix", 0))
+        hs = parse_hist_refs(a.get("hist_suffix", 0))
+        if hp:
+            pre = ",".join(ref_label(x) for x in hp)
+        if hs:
+            suf = ",".join(ref_label(x) for x in hs)
         pl = "（逐行）" if a.get("per_line") else ""
-        return f"添加前后缀{pl}：前「{pre}」 后「{suf}」"
+        sep_txt = ""
+        if hp or hs:
+            sep = a.get("hist_sep", " ")
+            sep_txt = f" 分隔「{sep if sep is not None else ' '}」"
+        return f"添加前后缀{pl}：前「{pre}」 后「{suf}」{sep_txt}"
     if typ == "notify":
         return f"显示通知：{a.get('value', '')}"
     if typ == "set_text":
@@ -248,12 +319,17 @@ class MacroEngine:
     """跑宏 + 检查触发器。完全在界面线程里执行（脚本要短小快）。"""
 
     def __init__(self, write_clipboard=None, notify=None, play_sound=None,
-                 adjacent_text=None, history_has=None):
+                 adjacent_text=None, history_has=None, list_text=None,
+                 item_text=None):
         self._write = write_clipboard
         self._notify = notify
         self._play = play_sound
         # 取相邻历史文本的回调：(原剪贴板文本, ±1) -> 上一条(-1)/下一条(+1) 的正文
         self._adjacent = adjacent_text
+        # 取当前列表第 N 行文本的回调（和界面分类/搜索联动，1 = 列表第一行）
+        self._list_text = list_text
+        # 按条目 ID 取正文的回调（前后缀用 #ID 引用条目）
+        self._item_text = item_text
         # 查历史里是否已有某内容，给宏脚本的 in_history(s) 用
         self._history_has = history_has
         self.data = load_macros()
@@ -485,68 +561,95 @@ class MacroEngine:
             elif typ == "add_affix":
                 pre = str(a.get("prefix", "") or "")
                 suf = str(a.get("suffix", "") or "")
-                # 用第 X 条历史当内容：1 = 上一条（ID 更小的最近一条），2 = 再往前一条…
-                hp = int(a.get("hist_prefix", 0) or 0)
-                hs = int(a.get("hist_suffix", 0) or 0)
-                # 「第X条」从当前这条算起：第1条=当前条，第2条=上一条（更早、ID更小）…
-                # 刚复制的内容永远是最新那条，不存在更新的可用条目，所以只往前（更早）找
-                hp_step = max(0, hp - 1)
-                hs_step = max(0, hs - 1)
-                if (hp > 0 or hs > 0) and self._adjacent is not None:
-                    if hp > 0:
-                        try:
-                            got = str(self._adjacent(text, hp_step, self._cur_item_id) or "")
-                        except Exception:
-                            got = ""
-                        if got:
-                            # 历史内容和当前正文之间补一个空格（已有空格就不补）
-                            pre = got + ("" if got.endswith((" ", "\n")) else " ") + pre
-                    if hs > 0:
-                        try:
-                            got = str(self._adjacent(text, hs_step, self._cur_item_id) or "")
-                        except Exception:
-                            got = ""
-                        if got:
-                            sep = "" if (not cur or cur.endswith((" ", "\n"))) else " "
-                            suf = sep + got + suf
-                # 前缀/后缀里可写 {上一条} / {下一条}：用相邻历史条目的内容替换
-                if ("{上一条}" in pre or "{下一条}" in pre
-                        or "{上一条}" in suf or "{下一条}" in suf):
+                hp_list = parse_hist_refs(a.get("hist_prefix", 0))
+                hs_list = parse_hist_refs(a.get("hist_suffix", 0))
+                special = bool(a.get("special", False))
+                sep = a.get("hist_sep", " ")
+                sep = " " if sep is None else str(sep)
+                if special:
+                    sep = sep.replace("\\n", "\n").replace("\\t", "\t")
+                use_hist = (bool(hp_list or hs_list)
+                            and (self._list_text is not None
+                                 or self._adjacent is not None
+                                 or self._item_text is not None))
+                if use_hist:
                     cache = {}
 
-                    def _adj(step: int) -> str:
-                        if step not in cache:
+                    def _hist_content(tok: str) -> str:
+                        tok = str(tok)
+                        if tok not in cache:
                             try:
-                                cache[step] = str(
-                                    self._adjacent(text, step, self._cur_item_id) or "")
+                                if tok.startswith("#"):
+                                    # #ID：按条目 ID 直接取正文
+                                    if self._item_text is not None:
+                                        cache[tok] = str(
+                                            self._item_text(int(tok[1:])) or "")
+                                    else:
+                                        cache[tok] = ""
+                                elif self._list_text is not None:
+                                    # 第 N 条 = 当前列表第 N 行（跟界面分类/搜索一致）
+                                    cache[tok] = str(self._list_text(int(tok)) or "")
+                                else:
+                                    step = max(0, int(tok) - 1)
+                                    cache[tok] = str(
+                                        self._adjacent(text, step, self._cur_item_id) or "")
                             except Exception:
-                                cache[step] = ""
-                        return cache[step]
+                                cache[tok] = ""
+                        return cache[tok]
 
-                    pre = pre.replace("{上一条}", _adj(-1)).replace("{下一条}", _adj(1))
-                    suf = suf.replace("{上一条}", _adj(-1)).replace("{下一条}", _adj(1))
-                # 已经有这个前缀/后缀就不重复加（例如正文本来就从 (ゲームCG) 开头）
-                pk = pre.strip()
-                sk = suf.strip()
+                    def _join_hist(line: str) -> str:
+                        # 前缀侧按填写顺序排在前面，当前文本在中间，后缀侧按填写顺序排在后面
+                        parts = [_hist_content(i) for i in hp_list]
+                        parts.append(line)
+                        parts.extend(_hist_content(i) for i in hs_list)
+                        parts = [p for p in parts if p != ""]
+                        return sep.join(parts)
 
-                def _affix_one(line: str) -> str:
-                    if pk and not line.startswith(pk):
-                        line = pre + line
-                    elif pre and not pk and not line.startswith(pre):
-                        line = pre + line
-                    if sk and not line.endswith(sk):
-                        line = line + suf
-                    elif suf and not sk and not line.endswith(suf):
-                        line = line + suf
-                    return line
-
-                if a.get("per_line"):
-                    # 逐行模式：多行文本每一行都加前缀/后缀（批量整理资源名用）
-                    cur = "\n".join(
-                        (_affix_one(ln) if ln.strip() else ln)
-                        for ln in cur.splitlines())
+                    if a.get("per_line"):
+                        cur = "\n".join(
+                            (_join_hist(ln) if ln.strip() else ln)
+                            for ln in cur.splitlines())
+                    else:
+                        cur = _join_hist(cur)
                 else:
-                    cur = _affix_one(cur)
+                    # 前缀/后缀里可写 {上一条} / {下一条}：用相邻历史条目的内容替换
+                    if ("{上一条}" in pre or "{下一条}" in pre
+                            or "{上一条}" in suf or "{下一条}" in suf):
+                        cache = {}
+
+                        def _adj(step: int) -> str:
+                            if step not in cache:
+                                try:
+                                    cache[step] = str(
+                                        self._adjacent(text, step, self._cur_item_id) or "")
+                                except Exception:
+                                    cache[step] = ""
+                            return cache[step]
+
+                        pre = pre.replace("{上一条}", _adj(-1)).replace("{下一条}", _adj(1))
+                        suf = suf.replace("{上一条}", _adj(-1)).replace("{下一条}", _adj(1))
+                    # 已经有这个前缀/后缀就不重复加（例如正文本来就从 (ゲームCG) 开头）
+                    pk = pre.strip()
+                    sk = suf.strip()
+
+                    def _affix_one(line: str) -> str:
+                        if pk and not line.startswith(pk):
+                            line = pre + line
+                        elif pre and not pk and not line.startswith(pre):
+                            line = pre + line
+                        if sk and not line.endswith(sk):
+                            line = line + suf
+                        elif suf and not sk and not line.endswith(suf):
+                            line = line + suf
+                        return line
+
+                    if a.get("per_line"):
+                        # 逐行模式：多行文本每一行都加前缀/后缀（批量整理资源名用）
+                        cur = "\n".join(
+                            (_affix_one(ln) if ln.strip() else ln)
+                            for ln in cur.splitlines())
+                    else:
+                        cur = _affix_one(cur)
             elif typ == "append_lines":
                 add = str(a.get("value", "") or "")
                 if add:

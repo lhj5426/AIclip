@@ -472,7 +472,12 @@ class MainWindow(QMainWindow):
                                   notify=self._macro_notify,
                                   play_sound=self._macro_play_sound,
                                   adjacent_text=self._adjacent_history_text,
-                                  history_has=self._history_has_text)
+                                  history_has=self._history_has_text,
+                                  list_text=self._history_line_text,
+                                  item_text=self._item_text_by_id)
+        # 给触发器编辑里的「添加前后缀」预览用：返回最近的历史文本（新的在前）
+        self.macros.history_recent = self._recent_history_texts
+        self.macros.item_text_by_id = self._item_text_by_id
         self.macros.set_enabled(bool(self.cfg["triggers_enabled"]))
         self.watcher.text_captured.connect(self._on_text_captured)
 
@@ -1445,18 +1450,54 @@ class MainWindow(QMainWindow):
     def _macro_notify(self, msg: str) -> None:
         self.status.showMessage(msg, 3000)
 
+    def _current_list_items(self, limit: int = 300) -> list[Item]:
+        """按主界面当前分类/搜索/星标等过滤后的列表顺序取条目（和界面一一对应）。"""
+        try:
+            args = self._query_args()
+            if getattr(self, "_search_all", False) and self.search.text().strip():
+                return self.library.query_all(**args, limit=limit, offset=0)
+            return self.db.query(**args, limit=limit, offset=0)
+        except Exception:
+            logging.exception("取当前列表条目失败")
+            return []
+
+    def _item_text_by_id(self, item_id: int) -> str:
+        """按条目 ID 取正文（前后缀里写 #ID 用）；图片/文件/找不到返回空串。"""
+        try:
+            it = self.db.get_item(int(item_id))
+        except Exception:
+            logging.exception("按ID取条目失败 id=%s", item_id)
+            return ""
+        if it is None or it.kind != KIND_TEXT:
+            return ""
+        return str(it.content or it.title or "")
+
+    def _history_line_text(self, idx: int) -> str:
+        """当前列表第 idx 行（1 起）的文本；图片/文件/越界返回空串。"""
+        try:
+            n = int(idx)
+        except (TypeError, ValueError):
+            return ""
+        if n < 1:
+            return ""
+        items = self._current_list_items(max(300, n))
+        if n > len(items):
+            return ""
+        it = items[n - 1]
+        if it.kind != KIND_TEXT:
+            return ""
+        return str(it.content or it.title or "")
+
     def _adjacent_history_text(self, text: str, step: int, item_id: int = 0) -> str:
         """取历史库里与当前条目相邻那条的正文。
 
         step：0 = 当前条目自己，1 = 上一条（更早/ID更小），2 = 再往前一条…
         优先按 item_id 定位（最稳：刚复制的条目就在最上面）；没有 id 时再按内容找。
         """
-        try:
-            rows = self.library.history.query(
-                limit=300, order_newest=bool(self.cfg["newest_on_top"]))
-        except Exception:
-            logging.exception("取相邻历史失败")
-            return ""
+        # 相对当前条目的上一条/下一条（{上一条}/{下一条} 用），
+        # 取当前分类列表里的文本条目（图片/文件没有正文，跳过）
+        rows = [it for it in self._current_list_items(300)
+                if it.kind == KIND_TEXT and (it.content or it.title)]
         idx = -1
         if item_id:
             for i, it in enumerate(rows):
@@ -1482,6 +1523,13 @@ class MainWindow(QMainWindow):
             nxt = rows[j]
             return nxt.content or nxt.title or ""
         return ""
+
+    def _recent_history_texts(self, limit: int = 100) -> list[str]:
+        """当前界面列表的前 limit 行文本（和界面分类/搜索一致），给前后缀预览用。"""
+        items = self._current_list_items(limit)
+        # 行号和界面行一一对应：图片/文件占行但不给文本（空串占位）
+        return [str(it.content or it.title or "") if it.kind == KIND_TEXT else ""
+                for it in items]
 
     def _history_has_text(self, text: str) -> bool:
         """历史库里是否已有正文正好等于 text 的条目（给宏脚本 in_history 用）。"""

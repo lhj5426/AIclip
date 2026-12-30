@@ -8,13 +8,14 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFileIconProvider, QFormLayout, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
-    QMessageBox, QPushButton, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QMessageBox, QPushButton, QSpinBox, QTextEdit, QToolButton, QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from ..macros import (
     ACTION_TYPES, COMPARE_LABELS, COND_LABEL, COND_TYPES,
-    action_summary, normalize_trigger,
+    action_summary, normalize_trigger, parse_hist_indices, parse_hist_refs,
 )
 from .. import winutil
 from .process_picker import ProcessPickerDialog, _AimButton
@@ -83,13 +84,17 @@ class FieldDialog(QDialog):
 
 
 class AffixDialog(QDialog):
-    """添加前后缀：文字前缀/后缀，或勾选「用历史条目」按第 X 条历史拼上/拼下。"""
+    """添加前后缀：文字前缀/后缀，或勾选「用历史条目」按若干条历史拼上/拼下。"""
 
-    def __init__(self, cur: dict | None = None, parent=None):
+    def __init__(self, cur: dict | None = None, parent=None, history_fn=None,
+                 item_text_fn=None):
         super().__init__(parent)
         cur = cur or {}
+        self._history_fn = history_fn
+        self._item_text_fn = item_text_fn
+        self._last_preview_html = None
         self.setWindowTitle("添加前后缀")
-        self.resize(480, 250)
+        self.resize(540, 470)
         self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
 
         lay = QVBoxLayout(self)
@@ -103,9 +108,10 @@ class AffixDialog(QDialog):
         form.addRow("后缀：", self.ed_suffix)
         lay.addLayout(form)
 
+        hp0 = parse_hist_refs(cur.get("hist_prefix", 0))
+        hs0 = parse_hist_refs(cur.get("hist_suffix", 0))
         self.cb_hist = QCheckBox("使用历史条目作为前后缀")
-        self.cb_hist.setChecked(bool(int(cur.get("hist_prefix", 0) or 0)
-                                     or int(cur.get("hist_suffix", 0) or 0)))
+        self.cb_hist.setChecked(bool(hp0 or hs0))
         lay.addWidget(self.cb_hist)
 
         self.hist_box = QWidget()
@@ -113,22 +119,51 @@ class AffixDialog(QDialog):
         hf.setContentsMargins(0, 0, 0, 0)
         hf.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
-        def _hist_row(cur_n: int):
-            w = QWidget()
-            row = QHBoxLayout(w)
-            row.setContentsMargins(0, 0, 0, 0)
-            row.addWidget(QLabel("第"))
-            sp = QSpinBox()
-            sp.setRange(0, 99)
-            sp.setValue(int(cur_n or 0))
-            row.addWidget(sp, 1)
-            row.addWidget(QLabel("条历史（0 = 不用）"))
-            return w, sp
+        ref_ph = "第几行：1=列表第1行，2=第2行…；按ID写 #10084；多条用逗号，如 2,3 或 #10084,#10085"
+        self.ed_hp = QLineEdit(",".join(hp0))
+        self.ed_hp.setPlaceholderText(ref_ph)
+        self.ed_hs = QLineEdit(",".join(hs0))
+        self.ed_hs.setPlaceholderText(ref_ph)
+        hf.addRow("前缀用：", self.ed_hp)
+        hf.addRow("后缀用：", self.ed_hs)
 
-        w_pre, self.sp_prefix = _hist_row(int(cur.get("hist_prefix", 0) or 0))
-        w_suf, self.sp_suffix = _hist_row(int(cur.get("hist_suffix", 0) or 0))
-        hf.addRow("前缀用：", w_pre)
-        hf.addRow("后缀用：", w_suf)
+        sep_row = QWidget()
+        sr = QHBoxLayout(sep_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.setSpacing(4)
+        self.cb_sep = QCheckBox("使用分隔符")
+        sep_saved = cur.get("hist_sep", " ")
+        sep_saved = " " if sep_saved is None else str(sep_saved)
+        self.cb_sep.setChecked(bool(sep_saved) or "hist_sep" not in cur)
+        self.ed_sep = QLineEdit(sep_saved if sep_saved else " ")
+        self.ed_sep.setPlaceholderText("默认一个空格；可填 -、_、| 等；留空=直接拼接")
+        sr.addWidget(self.cb_sep)
+        sr.addWidget(self.ed_sep, 1)
+        hf.addRow("分隔符：", sep_row)
+
+        # 预览：按填写的第几条历史把结果拼出来，方便直接看效果
+        prev_row = QWidget()
+        pr = QHBoxLayout(prev_row)
+        pr.setContentsMargins(0, 0, 0, 0)
+        pr.setSpacing(4)
+        self.lbl_preview = QLabel("预览（橙=前缀 · 红=复制的文本 · 蓝=后缀；数字=列表行号/#ID）")
+        self.lbl_preview.setStyleSheet("color:#6A7A8A;font-size:8.5pt;")
+        pr.addWidget(self.lbl_preview)
+        pr.addStretch(1)
+        self.btn_refresh = QPushButton("刷新")
+        self.btn_refresh.setFocusPolicy(Qt.NoFocus)
+        self.btn_refresh.setToolTip("重新读取条目内容，刷新预览（改过历史条目内容后点一下）")
+        self.btn_refresh.clicked.connect(self._update_preview)
+        pr.addWidget(self.btn_refresh)
+        self.ed_preview = QTextEdit()
+        self.ed_preview.setReadOnly(True)
+        self.ed_preview.setMaximumHeight(92)
+        self.ed_preview.setStyleSheet(
+            "QTextEdit{background:#FBFCFD;border:1px solid #D6DEE6;"
+            "border-radius:3px;padding:3px;color:#1A1A1A;}")
+        self.ed_preview.setPlaceholderText("填好历史序号后，这里显示拼出来的结果")
+        hf.addRow(prev_row)
+        hf.addRow(self.ed_preview)
         lay.addWidget(self.hist_box)
 
         self.cb_special = QCheckBox("允许特殊字符（\\n 换行、\\t 制表符）")
@@ -137,9 +172,11 @@ class AffixDialog(QDialog):
         self.cb_per_line = QCheckBox("逐行添加（多行文本每一行都加前后缀）")
         self.cb_per_line.setChecked(bool(cur.get("per_line", False)))
         lay.addWidget(self.cb_per_line)
-        tip = QLabel("勾选后不用手打文字，直接取历史条目：从当前这条开始往前数，第 1 条 = 当前这条，"
-                     "第 2 条 = 上一条历史（更早、ID 更小），第 3 条 = 再往前一条，以此类推。"
-                     "不勾就按上面的文字前缀/后缀。")
+        tip = QLabel("勾选历史条目后：填数字 = 主界面当前列表的第几行（1=第1行，跟分类/搜索联动）；"
+                     "填 #ID = 按条目固定 ID 取正文（如 #10084）。"
+                     "前缀/后缀都可填多条（逗号隔开），按填写顺序拼在原文前/后；"
+                     "分隔符可填任意字符（空格、-、_ 等），取消勾选「使用分隔符」或留空 = 直接拼接。"
+                     "不勾历史就按上面的文字前缀/后缀。")
         tip.setStyleSheet("color:#8A8A8A;font-size:8.5pt;")
         tip.setWordWrap(True)
         lay.addWidget(tip)
@@ -153,18 +190,110 @@ class AffixDialog(QDialog):
         lay.addWidget(bb)
 
         self.cb_hist.toggled.connect(self._sync_mode)
+        self.cb_sep.toggled.connect(self._sync_mode)
+        def _refresh(*_a):
+            self._sync_mode()
+            self._update_preview()
+        self.cb_hist.toggled.connect(_refresh)
+        for ed in (self.ed_hp, self.ed_hs, self.ed_sep, self.ed_prefix, self.ed_suffix):
+            ed.textChanged.connect(self._update_preview)
+        self.cb_special.toggled.connect(self._update_preview)
         self._sync_mode()
+        self._update_preview()
+
 
     def _sync_mode(self) -> None:
         use_hist = self.cb_hist.isChecked()
         self.hist_box.setVisible(use_hist)
         self.ed_prefix.setEnabled(not use_hist)
         self.ed_suffix.setEnabled(not use_hist)
+        self.ed_sep.setEnabled(use_hist and self.cb_sep.isChecked())
+
+    def _build_preview_html(self) -> str:
+        """按当前填写内容（历史行号/#ID + 分隔符）拼出预览 HTML。"""
+        if not self.cb_hist.isChecked():
+            return ""
+        hp = parse_hist_refs(self.ed_hp.text())
+        hs = parse_hist_refs(self.ed_hs.text())
+        if not hp and not hs:
+            return ""
+        texts: list[str] = []
+        if self._history_fn is not None:
+            try:
+                texts = [str(x) for x in (self._history_fn() or [])]
+            except Exception:
+                texts = []
+        if not texts:
+            return '<span style="color:#888888;">（没有历史记录可预览）</span>'
+        sep = self.ed_sep.text() if self.cb_sep.isChecked() else ""
+        if self.cb_special.isChecked():
+            sep = sep.replace("\\n", "\n").replace("\\t", "\t")
+
+        def _esc_html(t: str) -> str:
+            t = (t.replace("&", "&amp;").replace("<", "&lt;")
+                 .replace(">", "&gt;"))
+            return t.replace("\n", "<br>")
+
+        def pick(tok: str) -> str:
+            tok = str(tok)
+            if tok.startswith("#"):
+                n = int(tok[1:])
+                txt = ""
+                if self._item_text_fn is not None:
+                    try:
+                        txt = str(self._item_text_fn(n) or "")
+                    except Exception:
+                        txt = ""
+                return txt if txt else f"（没有ID {n}的文本）"
+            idx = int(tok)
+            if 1 <= idx <= len(texts):
+                return texts[idx - 1]
+            return f"（没有第{idx}条）"
+
+        # 红字段只是占位符，代表「复制的内容」本身，不取真实文本
+        cur_text = "[复制的内容]"
+        pre_parts = [pick(i) for i in hp]
+        suf_parts = [pick(i) for i in hs]
+        pre_parts = [p for p in pre_parts if p != ""]
+        suf_parts = [p for p in suf_parts if p != ""]
+        segs: list[tuple[str, str]] = []
+        for p in pre_parts:
+            segs.append((p, "#E67E22"))
+        if cur_text != "":
+            segs.append((cur_text, "#D93025"))
+        for p in suf_parts:
+            segs.append((p, "#2F80ED"))
+        if not segs:
+            return ""
+        sep_html = _esc_html(sep)
+        body = []
+        for i, (seg, col) in enumerate(segs):
+            if i > 0:
+                body.append(f'<span style="color:#888888;">{sep_html}</span>')
+            body.append(
+                f'<span style="color:{col};font-weight:600;">{_esc_html(seg)}</span>')
+        return "".join(body)
+
+    def _update_preview(self) -> None:
+        """按当前填写内容（历史条数 + 分隔符）实时预览拼出来的结果。"""
+        if not hasattr(self, "ed_preview"):
+            return
+        html = self._build_preview_html()
+        if html == getattr(self, "_last_preview_html", None):
+            return          # 没变化不重设，免得预览框闪、选中丢
+        self._last_preview_html = html
+        if html:
+            self.ed_preview.setHtml(html)
+        else:
+            self.ed_preview.setPlainText("")
 
     def _on_ok(self) -> None:
         if self.cb_hist.isChecked():
-            if self.sp_prefix.value() <= 0 and self.sp_suffix.value() <= 0:
-                QMessageBox.warning(self, "添加前后缀", "前缀和后缀至少有一个要选第几条历史。")
+            hp = parse_hist_refs(self.ed_hp.text())
+            hs = parse_hist_refs(self.ed_hs.text())
+            if not hp and not hs:
+                QMessageBox.warning(self, "添加前后缀",
+                                    "前缀和后缀至少有一边要填条目（例如 2、2,3 或 #10084）。")
                 return
         elif not self.ed_prefix.text() and not self.ed_suffix.text():
             QMessageBox.warning(self, "添加前后缀", "前缀和后缀至少要填一个。")
@@ -175,12 +304,17 @@ class AffixDialog(QDialog):
         use_hist = self.cb_hist.isChecked()
         pre = "" if use_hist else self.ed_prefix.text()
         suf = "" if use_hist else self.ed_suffix.text()
+        hp = parse_hist_refs(self.ed_hp.text()) if use_hist else []
+        hs = parse_hist_refs(self.ed_hs.text()) if use_hist else []
+        sep = ""
+        if use_hist and self.cb_sep.isChecked():
+            sep = self.ed_sep.text()
         if self.cb_special.isChecked():
             pre = pre.replace("\\n", "\n").replace("\\t", "\t")
             suf = suf.replace("\\n", "\n").replace("\\t", "\t")
+            sep = sep.replace("\\n", "\n").replace("\\t", "\t")
         return {"type": "add_affix", "prefix": pre, "suffix": suf,
-                "hist_prefix": self.sp_prefix.value() if use_hist else 0,
-                "hist_suffix": self.sp_suffix.value() if use_hist else 0,
+                "hist_prefix": hp, "hist_suffix": hs, "hist_sep": sep,
                 "special": self.cb_special.isChecked(),
                 "per_line": self.cb_per_line.isChecked()}
 
@@ -288,12 +422,15 @@ class TriggerEditDialog(QDialog):
     """触发器编辑窗口。"""
 
     def __init__(self, tr: dict | None = None, script_names: list[str] | None = None,
-                 parent=None, create_macro=None):
+                 parent=None, create_macro=None, history_fn=None, item_text_fn=None):
         super().__init__(parent)
         tr_norm = normalize_trigger(tr or {})
         self._actions: list[dict] = [dict(a) for a in tr_norm.get("actions", [])]
         self._script_names = list(script_names or [])
         self._create_macro = create_macro
+        self._history_fn = history_fn
+        self._item_text_fn = item_text_fn
+        self._last_preview_html = None
         self._child_dlgs: list[QDialog] = []
         self._cond_rows: dict[str, dict] = {}
 
@@ -536,7 +673,8 @@ class TriggerEditDialog(QDialog):
         self._open_child(dlg, lambda d: on_ok and on_ok(d.values()))
 
     def _ask_affix(self, cur: dict | None = None, on_ok=None) -> None:
-        dlg = AffixDialog(cur, None)
+        dlg = AffixDialog(cur, None, history_fn=self._history_fn,
+                          item_text_fn=self._item_text_fn)
         self._open_child(dlg, lambda d: on_ok and on_ok(d.values()))
 
     def _append_action(self, a: dict) -> None:

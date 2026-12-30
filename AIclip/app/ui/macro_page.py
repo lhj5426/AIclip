@@ -659,7 +659,10 @@ class MacroPage(QWidget):
         if not names:
             QMessageBox.information(self, "触发器", "还没有宏，先到「脚本」页新建一个。")
             return
-        dlg = TriggerEditDialog(None, names, None, create_macro=self._create_macro)
+        dlg = TriggerEditDialog(
+            None, names, None, create_macro=self._create_macro,
+            history_fn=getattr(self.engine, "history_recent", None),
+            item_text_fn=getattr(self.engine, "item_text_by_id", None))
 
         def on_ok(d):
             self.store.setdefault("triggers", []).append(d.values())
@@ -677,7 +680,10 @@ class MacroPage(QWidget):
             QMessageBox.information(self, "触发器", "还没有宏，先到「脚本」页新建一个。")
             return
         tr_obj = triggers[row]
-        dlg = TriggerEditDialog(tr_obj, names, None, create_macro=self._create_macro)
+        dlg = TriggerEditDialog(
+            tr_obj, names, None, create_macro=self._create_macro,
+            history_fn=getattr(self.engine, "history_recent", None),
+            item_text_fn=getattr(self.engine, "item_text_by_id", None))
 
         def on_ok(d):
             cur = self.store.get("triggers", [])
