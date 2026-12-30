@@ -302,7 +302,7 @@ class MacroPage(QWidget):
         v.addWidget(self.tbl_exclude, 1)
 
         row = QHBoxLayout()
-        for text, slot in (("新建", self._new_exclude), ("编辑", self._edit_exclude),
+        for text, slot in (("新建", self._new_exclude),
                            ("删除", self._del_exclude),
                            ("上移", lambda: self._move_exclude(-1)),
                            ("下移", lambda: self._move_exclude(1))):
@@ -395,7 +395,7 @@ class MacroPage(QWidget):
         w = QWidget()
         v = QVBoxLayout(w)
         v.addWidget(_hint(
-            "每个宏是一段 Python 代码。点「运行」用当前剪贴板内容试一次。"))
+            "每个宏是一段 Python 代码。双击一行编辑。"))
         self.tbl_scripts = _ClearTable(0, 1)
         self.tbl_scripts.setHorizontalHeaderLabels(["名称"])
         self.tbl_scripts.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -407,9 +407,8 @@ class MacroPage(QWidget):
         v.addWidget(self.tbl_scripts, 1)
 
         row = QHBoxLayout()
-        for text, slot in (("新建", self._new_script), ("编辑", self._edit_script),
+        for text, slot in (("新建", self._new_script),
                            ("删除", self._del_script), ("复制", self._dup_script),
-                           ("运行", self._run_script),
                            ("导入", self._import_script), ("导出", self._export_script),
                            ("上移", lambda: self._move_script(-1)),
                            ("下移", lambda: self._move_script(1))):
@@ -554,19 +553,6 @@ class MacroPage(QWidget):
                         if not (a.get("type") == "run_macro" and a.get("value") == name)]
         self._commit()
 
-    def _run_script(self) -> None:
-        row = self.tbl_scripts.currentRow()
-        scripts = self.store.get("scripts", [])
-        if not (0 <= row < len(scripts)):
-            QMessageBox.information(self, "运行宏", "先选一个宏。")
-            return
-        name = str(scripts[row].get("name"))
-        ok, err = self.engine.run_script(name, winutil.clipboard_text()) if self.engine is not None else (False, "宏引擎没启动")
-        if ok:
-            QMessageBox.information(self, "运行宏", f"已运行「{name}」。")
-        else:
-            QMessageBox.warning(self, "运行宏", f"「{name}」执行失败：\n{err}")
-
     def _import_script(self) -> None:
         f, _ = QFileDialog.getOpenFileName(
             self, "导入 Python 脚本", "", "Python 脚本 (*.py);;所有文件 (*)")
@@ -635,7 +621,6 @@ class MacroPage(QWidget):
 
         row = QHBoxLayout()
         btn_new = QPushButton("新建")
-        btn_edit = QPushButton("编辑")
         btn_del = QPushButton("删除")
         btn_dup = QPushButton("复制")
         btn_up = QPushButton("上移")
@@ -643,12 +628,11 @@ class MacroPage(QWidget):
         btn_up.setToolTip("往上挪，越靠上优先级越高（先匹配先执行）")
         btn_down.setToolTip("往下挪，越靠下优先级越低")
         btn_new.clicked.connect(self._new_trigger)
-        btn_edit.clicked.connect(self._edit_trigger)
         btn_del.clicked.connect(self._del_trigger)
         btn_dup.clicked.connect(self._dup_trigger)
         btn_up.clicked.connect(lambda: self._move_trigger(-1))
         btn_down.clicked.connect(lambda: self._move_trigger(1))
-        for b in (btn_new, btn_edit, btn_del, btn_dup, btn_up, btn_down):
+        for b in (btn_new, btn_del, btn_dup, btn_up, btn_down):
             row.addWidget(b)
         row.addStretch(1)
         v.addLayout(row)

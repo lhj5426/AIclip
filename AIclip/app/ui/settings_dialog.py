@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QGroupBox, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox, QPushButton,
     QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -57,6 +57,8 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
         lay.addWidget(bb)
+        # 不按内容的最小尺寸卡死窗口：允许用户把设置窗口拉窄（内容会挤一点/裁掉）
+        lay.setSizeConstraint(QLayout.SetNoConstraint)
         self.tabs = tabs
         if macro_tab is not None:
             # 从帮助菜单直接打开剪贴板宏：跳到指定子页（0=脚本 1=触发器）

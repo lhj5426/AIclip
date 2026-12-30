@@ -217,6 +217,19 @@ def normalize_trigger(t: dict) -> dict:
     d.setdefault("name", "")
     d.setdefault("enabled", True)
     d.setdefault("event", "clipboard")
+    ex: list[dict] = []
+    for e in (d.get("excludes") or []):
+        if not isinstance(e, dict):
+            continue
+        v = str(e.get("value", "") or "").strip()
+        if not v:
+            continue
+        ex.append({
+            "type": "keyword" if str(e.get("type", "")) == "keyword" else "program",
+            "value": v,
+            "enabled": bool(e.get("enabled", True)),
+        })
+    d["excludes"] = ex
     for k in ("use_text", "match_text", "regex", "case_sensitive", "proc", "script"):
         d.pop(k, None)
     return d
@@ -315,6 +328,35 @@ def actions_summary(t: dict) -> str:
     return "；".join(action_summary(a) for a in acts)
 
 
+def _hit_excludes(items, text: str, app: str = "") -> bool:
+    """排除项命中判断：程序名相同 或 文本包含关键字（enabled=False 的不生效）。"""
+    base = os.path.basename(str(app or "")).strip().lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    body = (text or "").lower()
+    for e in items or []:
+        if not isinstance(e, dict):
+            continue
+        if not bool(e.get("enabled", True)):
+            continue          # 关掉开关的排除项不生效
+        typ = str(e.get("type", "program"))
+        val = str(e.get("value", "") or "").strip()
+        if not val:
+            continue
+        if typ == "program":
+            if not base:
+                continue
+            q = os.path.basename(val).strip().lower()
+            if q.endswith(".exe"):
+                q = q[:-4]
+            if q and q == base:
+                return True
+        else:
+            if val.lower() in body:
+                return True
+    return False
+
+
 class MacroEngine:
     """跑宏 + 检查触发器。完全在界面线程里执行（脚本要短小快）。"""
 
@@ -350,31 +392,7 @@ class MacroEngine:
                       for v in self.data.get("exclude_programs", [])]
                      + [{"type": "keyword", "value": v}
                         for v in self.data.get("exclude_keywords", [])])
-        base = os.path.basename(str(app or "")).strip().lower()
-        if base.endswith(".exe"):
-            base = base[:-4]
-        body = (text or "").lower()
-        for e in items:
-            if not isinstance(e, dict):
-                continue
-            if not bool(e.get("enabled", True)):
-                continue          # 关掉开关的排除项不生效
-            typ = str(e.get("type", "program"))
-            val = str(e.get("value", "") or "").strip()
-            if not val:
-                continue
-            if typ == "program":
-                if not base:
-                    continue
-                q = os.path.basename(val).strip().lower()
-                if q.endswith(".exe"):
-                    q = q[:-4]
-                if q and q == base:
-                    return True
-            else:
-                if val.lower() in body:
-                    return True
-        return False
+        return _hit_excludes(items, text, app)
 
     def set_enabled(self, on: bool) -> None:
         """触发器总开关。手动运行宏不受影响，只是触发器不再自动跑。"""
@@ -503,6 +521,9 @@ class MacroEngine:
     @staticmethod
     def _matches(t: dict, text: str, ctx: dict) -> bool:
         if not t.get("enabled", True):
+            return False
+        # 这个触发器自己的独立排除：命中就不跑它，别的触发器不受影响
+        if _hit_excludes(t.get("excludes") or [], text, str(ctx.get("app") or "")):
             return False
         for c in t.get("conditions", []) or []:
             ctype = c.get("type")

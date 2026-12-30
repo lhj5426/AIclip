@@ -418,6 +418,46 @@ class ReplaceDialog(QDialog):
                 "special": self.cb_special.isChecked()}
 
 
+class _TriggerExcludeDialog(QDialog):
+    """单条触发器独立排除项：程序名 或 关键字。"""
+
+    def __init__(self, cur: dict | None = None, parent=None):
+        super().__init__(parent)
+        cur = cur or {}
+        self.setWindowTitle("排除项")
+        self.resize(380, 140)
+        self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.cb_type = QComboBox()
+        self.cb_type.addItem("程序", "program")
+        self.cb_type.addItem("关键字", "keyword")
+        idx = self.cb_type.findData(str(cur.get("type", "program") or "program"))
+        self.cb_type.setCurrentIndex(idx if idx >= 0 else 0)
+        self.ed_val = QLineEdit(str(cur.get("value", "") or ""))
+        self.ed_val.setPlaceholderText("程序名（如 notepad）或文本关键字")
+        form.addRow("类型", self.cb_type)
+        form.addRow("内容", self.ed_val)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("确定")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self._on_ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _on_ok(self) -> None:
+        if not self.ed_val.text().strip():
+            QMessageBox.warning(self, "排除项", "内容不能为空。")
+            return
+        self.accept()
+
+    def values(self) -> dict:
+        return {"type": self.cb_type.currentData() or "program",
+                "value": self.ed_val.text().strip()}
+
+
 class TriggerEditDialog(QDialog):
     """触发器编辑窗口。"""
 
@@ -468,6 +508,7 @@ class TriggerEditDialog(QDialog):
             "正则表达式 / 通配符。"))
         lay.addWidget(g)
 
+
         g2 = QGroupBox("操作（按顺序执行）")
         v2 = QVBoxLayout(g2)
         self.lst_actions = QListWidget()
@@ -499,6 +540,27 @@ class TriggerEditDialog(QDialog):
         v2.addLayout(row)
         lay.addWidget(g2)
 
+        g_ex = QGroupBox("这个触发器的独立排除（命中就不跑它，别的触发器不受影响）")
+        v_ex = QVBoxLayout(g_ex)
+        self.lst_excludes = QListWidget()
+        self.lst_excludes.setMaximumHeight(80)
+        self.lst_excludes.itemDoubleClicked.connect(lambda *_: self._edit_exclude())
+        v_ex.addWidget(self.lst_excludes)
+        row_ex = QHBoxLayout()
+        btn_ex_new = QPushButton("新建")
+        btn_ex_del = QPushButton("删除")
+        btn_ex_new.clicked.connect(self._new_exclude)
+        btn_ex_del.clicked.connect(self._del_exclude)
+        row_ex.addWidget(btn_ex_new)
+        row_ex.addWidget(btn_ex_del)
+        row_ex.addStretch(1)
+        v_ex.addLayout(row_ex)
+        lay.addWidget(g_ex)
+        self._excludes: list[dict] = [
+            dict(e) for e in (tr_norm.get("excludes") or [])
+            if isinstance(e, dict) and str(e.get("value", "") or "").strip()]
+        self._refresh_excludes()
+
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("确定")
         bb.button(QDialogButtonBox.Cancel).setText("取消")
@@ -507,6 +569,41 @@ class TriggerEditDialog(QDialog):
         lay.addWidget(bb)
 
         self._refresh_actions()
+
+    # ------------------------------------------------------------ 独立排除
+    def _refresh_excludes(self) -> None:
+        self.lst_excludes.clear()
+        for e in self._excludes:
+            typ = "程序" if str(e.get("type", "program")) == "program" else "关键字"
+            self.lst_excludes.addItem(QListWidgetItem(f"{typ}：{e.get('value', '')}"))
+
+    def _new_exclude(self) -> None:
+        dlg = _TriggerExcludeDialog(None, None)
+        def ok(d):
+            v = d.values()
+            self._excludes.append({"type": v["type"], "value": v["value"],
+                                   "enabled": True})
+            self._refresh_excludes()
+        self._open_child(dlg, ok)
+
+    def _edit_exclude(self) -> None:
+        row = self.lst_excludes.currentRow()
+        if not (0 <= row < len(self._excludes)):
+            return
+        cur = self._excludes[row]
+        dlg = _TriggerExcludeDialog(cur, None)
+        def ok(d):
+            v = d.values()
+            self._excludes[row] = {"type": v["type"], "value": v["value"],
+                                   "enabled": bool(cur.get("enabled", True))}
+            self._refresh_excludes()
+        self._open_child(dlg, ok)
+
+    def _del_exclude(self) -> None:
+        row = self.lst_excludes.currentRow()
+        if 0 <= row < len(self._excludes):
+            self._excludes.pop(row)
+            self._refresh_excludes()
 
     # ------------------------------------------------------------ 条件行
     def _build_cond_row(self, parent_lay, ctype: str, existing: dict | None) -> None:
@@ -790,5 +887,6 @@ class TriggerEditDialog(QDialog):
             "enabled": self.cb_enabled.isChecked(),
             "event": self.cb_event.currentData() or "clipboard",
             "conditions": conds,
+            "excludes": [dict(e) for e in self._excludes],
             "actions": [dict(a) for a in self._actions],
         }
