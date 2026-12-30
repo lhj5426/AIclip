@@ -11,7 +11,8 @@ ClipboardFusion https://www.clipboardfusion.com/ 的宏处理功能
 
 界面丑不拉几但纯粹且实用WIN剪贴板工具
 
-<img width="335" height="809" alt="image" src="https://github.com/user-attachments/assets/a6979dad-cad6-4387-833e-bc1f1b91bbef" />
+<img width="931" height="860" alt="image" src="https://github.com/user-attachments/assets/f1d3fd38-38cb-4c7d-bed8-e8f42001b251" />
+
 
 
 这个剪贴板 clipdiary 我用了至少5 6年以上 说实话我习惯也喜欢这个界面 
